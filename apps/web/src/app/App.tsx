@@ -1,0 +1,1021 @@
+import { FormEvent, useEffect, useRef, useState } from "react";
+
+type Card = { suit: string; rank: string };
+type User = { id: string; email: string; nickname: string };
+type RecordItem = {
+  id: string;
+  gameType: string;
+  playMode: string;
+  outcome: string;
+  playedAt: string;
+};
+type Room = {
+  id: string;
+  roomName: string;
+  gameType: string;
+  roomStatus: string;
+  maxCapacity: number;
+  participantCount?: number;
+  participants: { isReady: boolean; user: { id: string; nickname: string } }[];
+};
+type BlackjackState = {
+  playerHand: Card[];
+  dealerHand: Card[];
+  phase: "PLAYER_TURN" | "DEALER_TURN" | "FINISHED";
+  result?: "PLAYER_WIN" | "DEALER_WIN" | "DRAW";
+};
+type Session = { id: string; state: BlackjackState };
+type MultiplayerPlayerState = { userId: string; hand: Card[]; stood: boolean; result?: "PLAYER_WIN" | "DEALER_WIN" | "DRAW" };
+type MultiplayerBlackjackState = {
+  players: MultiplayerPlayerState[];
+  dealerHand: Card[];
+  phase: "PLAYER_TURN" | "DEALER_TURN" | "FINISHED";
+  activePlayerIndex: number;
+};
+type MultiplayerSession = { id: string; roomId: string; state: MultiplayerBlackjackState };
+type View = "home" | "blackjack" | "multiplayer" | "lobby" | "mypage" | "records";
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ?? "http://localhost:3000/api";
+const WS_BASE_URL = import.meta.env.VITE_WS_BASE_URL ?? "ws://localhost:3000";
+const TOKEN_KEY = "tableplay.accessToken";
+const VIEW_KEY = "tableplay.view";
+const SESSION_KEY = "tableplay.singleSession";
+const MULTIPLAYER_SESSION_KEY = "tableplay.multiplayerSession";
+const LOBBY_ROOM_KEY = "tableplay.lobbyRoomId";
+
+function readStored<T>(key: string): T | null {
+  try {
+    const value = localStorage.getItem(key);
+    return value ? (JSON.parse(value) as T) : null;
+  } catch {
+    localStorage.removeItem(key);
+    return null;
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  token?: string,
+): Promise<T> {
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...options.headers,
+    },
+  });
+  if (!response.ok) {
+    const error = await response
+      .json()
+      .catch(() => ({ message: "요청에 실패했습니다." }));
+    throw new Error(
+      Array.isArray(error.message) ? error.message.join(", ") : error.message,
+    );
+  }
+  return response.json() as Promise<T>;
+}
+
+export function App() {
+  const [token, setToken] = useState<string | null>(() =>
+    localStorage.getItem(TOKEN_KEY),
+  );
+  const [user, setUser] = useState<User | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [nickname, setNickname] = useState("");
+  const [session, setSession] = useState<Session | null>(() => readStored<Session>(SESSION_KEY));
+  const [multiplayerSession, setMultiplayerSession] = useState<MultiplayerSession | null>(() => readStored<MultiplayerSession>(MULTIPLAYER_SESSION_KEY));
+  const [lobbyRoomId, setLobbyRoomId] = useState<string | null>(() => localStorage.getItem(LOBBY_ROOM_KEY));
+  const [view, setView] = useState<View>(() => (localStorage.getItem(VIEW_KEY) as View | null) ?? "home");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!token) return;
+    request<User>("/auth/me", {}, token)
+      .then(setUser)
+      .catch(() => logout());
+  }, [token]);
+
+  useEffect(() => {
+    localStorage.setItem(VIEW_KEY, view);
+  }, [view]);
+
+  useEffect(() => {
+    if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    else localStorage.removeItem(SESSION_KEY);
+  }, [session]);
+
+  useEffect(() => {
+    if (multiplayerSession) localStorage.setItem(MULTIPLAYER_SESSION_KEY, JSON.stringify(multiplayerSession));
+    else localStorage.removeItem(MULTIPLAYER_SESSION_KEY);
+  }, [multiplayerSession]);
+
+  function logout() {
+    localStorage.removeItem(TOKEN_KEY);
+    setToken(null);
+    setUser(null);
+    setSession(null);
+    setMultiplayerSession(null);
+    localStorage.removeItem(VIEW_KEY);
+    localStorage.removeItem(LOBBY_ROOM_KEY);
+    setView("home");
+  }
+
+  async function submitAuth(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoading(true);
+    setError("");
+    try {
+      const path = authMode === "login" ? "/auth/login" : "/auth/register";
+      const body =
+        authMode === "login"
+          ? { email, password }
+          : { email, nickname, password };
+      const result = await request<{ accessToken: string; user: User }>(path, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      localStorage.setItem(TOKEN_KEY, result.accessToken);
+      setToken(result.accessToken);
+      setUser(result.user);
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "인증에 실패했습니다.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function startBlackjack() {
+    if (!token) return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(
+        await request<Session>(
+          "/game-sessions",
+          {
+            method: "POST",
+            body: JSON.stringify({ gameType: "BLACKJACK", playMode: "SINGLE" }),
+          },
+          token,
+        ),
+      );
+      setView("blackjack");
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "게임을 시작할 수 없습니다.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function sendAction(action: "HIT" | "STAND") {
+    if (!token || !session) return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(
+        await request<Session>(
+          `/game-sessions/${session.id}/actions`,
+          { method: "POST", body: JSON.stringify({ action }) },
+          token,
+        ),
+      );
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "게임 행동을 처리할 수 없습니다.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  if (!token || !user)
+    return (
+      <main className="auth-layout">
+        <section className="intro-panel">
+          <p className="eyebrow">TABLEPLAY</p>
+          <h1>오늘은 뭘 해볼까?</h1>
+          <p>우리끼리 즐기는 작은 게임 세상</p>
+        </section>
+        <form className="auth-card" onSubmit={submitAuth}>
+          <p className="eyebrow">ACCOUNT</p>
+          <h2>{authMode === "login" ? "다시 오셨군요" : "계정 만들기"}</h2>
+          {authMode === "register" && (
+            <label>
+              닉네임
+              <input
+                value={nickname}
+                onChange={(event) => setNickname(event.target.value)}
+                required
+                minLength={2}
+                maxLength={50}
+              />
+            </label>
+          )}
+          <label>
+            이메일
+            <input
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              required
+            />
+          </label>
+          <label>
+            비밀번호
+            <input
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              required
+              minLength={8}
+            />
+          </label>
+          {error && <p className="error-message">{error}</p>}
+          <button className="primary-button" disabled={loading} type="submit">
+            {loading
+              ? "처리 중..."
+              : authMode === "login"
+                ? "로그인"
+                : "회원가입"}
+          </button>
+          <button
+            className="text-button"
+            type="button"
+            onClick={() => {
+              setAuthMode(authMode === "login" ? "register" : "login");
+              setError("");
+            }}
+          >
+            {authMode === "login"
+              ? "처음이라면 회원가입"
+              : "이미 계정이 있다면 로그인"}
+          </button>
+        </form>
+      </main>
+    );
+
+  if (view === "mypage")
+    return (
+      <MyPage
+        user={user}
+        token={token}
+        onUserUpdated={setUser}
+        onLogout={logout}
+        onHome={() => setView("home")}
+        onRecords={() => setView("records")}
+      />
+    );
+  if (view === "records")
+    return (
+      <Records
+        token={token}
+        onHome={() => setView("home")}
+        onProfile={() => setView("mypage")}
+      />
+    );
+  if (view === "lobby")
+    return <Lobby token={token} user={user} initialRoomId={lobbyRoomId} onHome={() => { setLobbyRoomId(null); setView("home"); }} onSessionStarted={(nextSession) => { setLobbyRoomId(null); setMultiplayerSession(nextSession); setView("multiplayer"); }} />;
+  if (view === "multiplayer" && multiplayerSession)
+    return <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
+  if (view === "blackjack" && session) {
+    const finished = session.state.phase === "FINISHED";
+    return (
+      <main className="game-layout">
+        <Header
+          nickname={user.nickname}
+          onHome={() => {
+            setView("home");
+            setSession(null);
+          }}
+          onRecords={() => setView("records")}
+          onProfile={() => setView("mypage")}
+          onLogout={logout}
+        />
+        <section className="table-card">
+          <div className="table-header">
+            <div>
+              <p className="eyebrow">BLACKJACK TABLE</p>
+              <h2>
+                {finished
+                  ? resultLabel(session.state.result)
+                  : "당신의 차례입니다"}
+              </h2>
+            </div>
+            <button
+              className="secondary-button"
+              onClick={startBlackjack}
+              disabled={loading}
+            >
+              새 게임
+            </button>
+          </div>
+          <div className="hands">
+            <Hand title="DEALER" cards={session.state.dealerHand} />
+            <Hand title="YOU" cards={session.state.playerHand} />
+          </div>
+          <div className="action-bar">
+            <button
+              className="secondary-button"
+              onClick={() => sendAction("HIT")}
+              disabled={loading || finished}
+            >
+              HIT
+            </button>
+            <button
+              className="primary-button"
+              onClick={() => sendAction("STAND")}
+              disabled={loading || finished}
+            >
+              STAND
+            </button>
+          </div>
+        </section>
+        <Rules />
+      </main>
+    );
+  }
+  return (
+    <Home
+      nickname={user.nickname}
+      loading={loading}
+      error={error}
+      onStart={startBlackjack}
+      onLobby={() => setView("lobby")}
+      onRecords={() => setView("records")}
+      onProfile={() => setView("mypage")}
+      onLogout={logout}
+    />
+  );
+}
+
+function Home({
+  nickname,
+  loading,
+  error,
+  onStart,
+  onLobby,
+  onRecords,
+  onProfile,
+  onLogout,
+}: {
+  nickname: string;
+  loading: boolean;
+  error: string;
+  onStart: () => void;
+  onLobby: () => void;
+  onRecords: () => void;
+  onProfile: () => void;
+  onLogout: () => void;
+}) {
+  return (
+    <main className="home-layout">
+      <Header
+        nickname={nickname}
+        onHome={() => undefined}
+        onRecords={onRecords}
+        onProfile={onProfile}
+        onLogout={onLogout}
+      />
+      <section className="home-hero">
+        <p className="eyebrow">TABLEPLAY / GAME LOUNGE</p>
+        <h1>오늘은 뭘 해볼까?</h1>
+        <p>혼자서 즐겨도 좋고, 친구와 함께해도 좋아요.</p>
+        <div className="mode-switch">
+          <button type="button" className="mode-active">
+            혼자 플레이
+          </button>
+          <button type="button" onClick={() => onLobby()}>
+            친구와 플레이
+          </button>
+        </div>
+      </section>
+      <section className="game-section">
+        <div className="section-title">
+          <h2>게임 고르기</h2>
+          <span>01 / 04</span>
+        </div>
+        <div className="game-grid">
+          <GameCard
+            title="오목"
+            subtitle="5개를 이어요"
+            color="pink"
+            disabled
+          />
+          <GameCard
+            title="틱택토"
+            subtitle="빠르게 한 판"
+            color="yellow"
+            disabled
+          />
+          <GameCard
+            title="블랙잭"
+            subtitle="21에 가까워지기"
+            color="green"
+            onClick={onStart}
+          />
+          <GameCard
+            title="섯다"
+            subtitle="패를 비교해요"
+            color="purple"
+            disabled
+          />
+        </div>
+      </section>
+      <Rules />
+      {error && <p className="error-message page-error">{error}</p>}
+      {loading && (
+        <p className="loading-label">테이블을 준비하고 있습니다...</p>
+      )}
+      <footer>오늘의 게임을 골라 테이블에 앉아보세요.</footer>
+    </main>
+  );
+}
+function Header({
+  nickname,
+  onHome,
+  onRecords,
+  onProfile,
+  onLogout,
+}: {
+  nickname: string;
+  onHome: () => void;
+  onRecords: () => void;
+  onProfile: () => void;
+  onLogout: () => void;
+}) {
+  return (
+    <header className="site-header">
+      <button className="brand" onClick={onHome}>
+        TABLEPLAY<small>우리끼리 즐기는 작은 게임 세상</small>
+      </button>
+      <nav>
+        <button onClick={onRecords}>전적</button>
+        <button onClick={onProfile}>마이페이지</button>
+        <button className="logout-button" onClick={onLogout}>
+          로그아웃
+        </button>
+      </nav>
+    </header>
+  );
+}
+function MyPage({
+  user,
+  token,
+  onUserUpdated,
+  onLogout,
+  onHome,
+  onRecords,
+}: {
+  user: User;
+  token: string;
+  onUserUpdated: (user: User) => void;
+  onLogout: () => void;
+  onHome: () => void;
+  onRecords: () => void;
+}) {
+  const [nickname, setNickname] = useState(user.nickname);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  async function update(event: FormEvent) {
+    event.preventDefault();
+    try {
+      const updated = await request<User>(
+        "/users/me",
+        { method: "PATCH", body: JSON.stringify({ nickname }) },
+        token,
+      );
+      onUserUpdated(updated);
+      setMessage("회원정보를 저장했습니다.");
+      setError("");
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "저장에 실패했습니다.",
+      );
+    }
+  }
+  async function withdraw() {
+    if (!window.confirm("정말 회원탈퇴하시겠습니까?")) return;
+    await request("/users/me", { method: "DELETE" }, token);
+    onLogout();
+  }
+  return (
+    <main className="simple-page">
+      <Header
+        nickname={user.nickname}
+        onHome={onHome}
+        onRecords={onRecords}
+        onProfile={() => undefined}
+        onLogout={onLogout}
+      />
+      <section className="profile-card">
+        <p className="eyebrow">MY PAGE</p>
+        <h1>회원정보 관리</h1>
+        <form onSubmit={update}>
+          <label>
+            이메일
+            <input value={user.email} disabled />
+          </label>
+          <label>
+            닉네임
+            <input
+              value={nickname}
+              onChange={(event) => setNickname(event.target.value)}
+              minLength={2}
+              maxLength={50}
+              required
+            />
+          </label>
+          {message && <p className="success-message">{message}</p>}
+          {error && <p className="error-message">{error}</p>}
+          <button className="primary-button" type="submit">
+            저장하기
+          </button>
+        </form>
+        <button className="withdraw-button" onClick={withdraw}>
+          회원탈퇴
+        </button>
+      </section>
+    </main>
+  );
+}
+function Records({
+  token,
+  onHome,
+  onProfile,
+}: {
+  token: string;
+  onHome: () => void;
+  onProfile: () => void;
+}) {
+  const [records, setRecords] = useState<RecordItem[] | null>(null);
+  useEffect(() => {
+    request<RecordItem[]>("/users/me/records", {}, token)
+      .then(setRecords)
+      .catch(() => setRecords([]));
+  }, [token]);
+  return (
+    <main className="simple-page">
+      <Header
+        nickname=""
+        onHome={onHome}
+        onRecords={() => undefined}
+        onProfile={onProfile}
+        onLogout={onHome}
+      />
+      <section className="profile-card records-card">
+        <p className="eyebrow">MY RECORDS</p>
+        <h1>나의 전적</h1>
+        {records?.length ? (
+          <div className="records-list">
+            {records.map((record) => (
+              <div className="record-row" key={record.id}>
+                <strong>{record.gameType}</strong>
+                <span>{record.outcome}</span>
+                <small>{new Date(record.playedAt).toLocaleDateString()}</small>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="empty-state">아직 기록된 게임이 없습니다.</p>
+        )}
+      </section>
+    </main>
+  );
+}
+function Lobby({
+  token,
+  user,
+  initialRoomId,
+  onHome,
+  onSessionStarted,
+}: {
+  token: string;
+  user: User;
+  initialRoomId: string | null;
+  onHome: () => void;
+  onSessionStarted: (session: MultiplayerSession) => void;
+}) {
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [roomName, setRoomName] = useState("");
+  const [gameType, setGameType] = useState("BLACKJACK");
+  const [currentRoom, setCurrentRoom] = useState<Room | null>(null);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const [error, setError] = useState("");
+
+  async function loadRooms() {
+    try {
+      setRooms(await request<Room[]>("/rooms"));
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "방 목록을 불러오지 못했습니다.",
+      );
+    }
+  }
+  useEffect(() => {
+    void loadRooms();
+    const refreshTimer = window.setInterval(() => void loadRooms(), 2000);
+    return () => {
+      window.clearInterval(refreshTimer);
+      socketRef.current?.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!initialRoomId) return;
+    request<Room>(`/rooms/${initialRoomId}`)
+      .then(connectToRoom)
+      .catch(() => setError("게임룸 정보를 불러오지 못했습니다."));
+  }, [initialRoomId]);
+
+  function connectToRoom(room: Room) {
+    localStorage.setItem(LOBBY_ROOM_KEY, room.id);
+    socketRef.current?.close();
+    const connection = new WebSocket(
+      `${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`,
+    );
+    connection.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { event: string; data: Room | MultiplayerSession };
+      if (message.event === "connected")
+        connection.send(
+          JSON.stringify({ event: "room.join", data: { roomId: room.id } }),
+        );
+      if (message.event === "room.updated") setCurrentRoom(message.data as Room);
+      if (message.event === "session.started") onSessionStarted(message.data as MultiplayerSession);
+    };
+    connection.onerror = () =>
+      setError("멀티플레이 서버에 연결하지 못했습니다.");
+    connection.onclose = () => {
+      if (socketRef.current !== connection) return;
+      socketRef.current = null;
+      setSocket(null);
+      setCurrentRoom(null);
+      localStorage.removeItem(LOBBY_ROOM_KEY);
+    };
+    socketRef.current = connection;
+    setSocket(connection);
+  }
+
+  async function createRoom(event: FormEvent) {
+    event.preventDefault();
+    try {
+      const room = await request<Room>(
+        "/rooms",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            roomName: roomName || `${user.nickname}의 방`,
+            gameType,
+            maxCapacity: 2,
+          }),
+        },
+        token,
+      );
+      connectToRoom(room);
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : "방을 만들지 못했습니다.",
+      );
+    }
+  }
+  function setReady() {
+    if (socket && currentRoom)
+      socket.send(
+        JSON.stringify({
+          event: "room.ready",
+          data: {
+            roomId: currentRoom.id,
+            isReady: !currentRoom.participants.find(
+              (participant) => participant.user.id === user.id,
+            )?.isReady,
+          },
+        }),
+      );
+  }
+
+  function leaveRoom() {
+    if (socketRef.current) {
+      if (currentRoom) {
+        socketRef.current.send(
+          JSON.stringify({
+            event: "room.leave",
+            data: { roomId: currentRoom.id },
+          }),
+        );
+      }
+      socketRef.current.close();
+    }
+    socketRef.current = null;
+    localStorage.removeItem(LOBBY_ROOM_KEY);
+    setSocket(null);
+    setCurrentRoom(null);
+    setError("");
+    void loadRooms();
+  }
+
+  return (
+    <main className="simple-page">
+      <Header
+        nickname={user.nickname}
+        onHome={onHome}
+        onRecords={() => undefined}
+        onProfile={() => undefined}
+        onLogout={onHome}
+      />
+      <section className="profile-card lobby-card">
+        <p className="eyebrow">MULTIPLAYER LOBBY</p>
+        <h1>친구와 플레이</h1>
+        {currentRoom ? (
+          <>
+            <p className="lobby-room-name">{currentRoom.roomName}</p>
+            <div className="room-members">
+              {currentRoom.participants.map((participant) => (
+                <div className="member-row" key={participant.user.id}>
+                  <span>{participant.user.nickname}</span>
+                  <small>{participant.isReady ? "준비 완료" : "대기 중"}</small>
+                </div>
+              ))}
+            </div>
+            <button className="primary-button" onClick={setReady}>
+              준비 상태 변경
+            </button>
+            <button className="secondary-button" onClick={leaveRoom}>
+              로비로 나가기
+            </button>
+          </>
+        ) : (
+          <>
+            <form onSubmit={createRoom} className="create-room-form">
+              <label>
+                방 이름
+                <input
+                  value={roomName}
+                  onChange={(event) => setRoomName(event.target.value)}
+                  placeholder="방 이름을 입력하세요"
+                />
+              </label>
+              <label>
+                게임 종류
+                <select value={gameType} onChange={(event) => setGameType(event.target.value)}>
+                  <option value="BLACKJACK">블랙잭</option>
+                  <option value="OMOK">오목</option>
+                  <option value="TIC_TAC_TOE">틱택토</option>
+                  <option value="SEOTDA">섯다</option>
+                </select>
+              </label>
+              <button className="primary-button" type="submit">
+                방 만들기
+              </button>
+            </form>
+            <div className="room-list">
+              {rooms.length ? (
+                rooms.map((room) => (
+                  <button
+                    className="room-row"
+                    key={room.id}
+                    onClick={() => connectToRoom(room)}
+                  >
+                    <strong>{room.roomName}</strong>
+                    <span>
+                      {room.participantCount ?? 0}/{room.maxCapacity}명
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <p className="empty-state">참여 가능한 방이 없습니다.</p>
+              )}
+            </div>
+          </>
+        )}
+        {error && <p className="error-message">{error}</p>}
+      </section>
+    </main>
+  );
+}
+
+function MultiplayerBlackjack({
+  token,
+  user,
+  session,
+  onBackToRoom,
+}: {
+  token: string;
+  user: User;
+  session: MultiplayerSession;
+  onBackToRoom: () => void;
+}) {
+  const [state, setState] = useState(session.state);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
+  const [error, setError] = useState("");
+  const currentPlayer = state.players.find((player) => player.userId === user.id);
+  const activePlayer = state.players[state.activePlayerIndex];
+  const isMyTurn = state.phase === "PLAYER_TURN" && activePlayer?.userId === user.id;
+
+  useEffect(() => {
+    let disposed = false;
+    const connection = new WebSocket(`${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`);
+    connection.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { event: string; data: MultiplayerSession | Room };
+      if (message.event === "connected") {
+        connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
+      }
+      if (message.event === "session.updated") setState((message.data as MultiplayerSession).state);
+    };
+    connection.onerror = () => {
+      if (!disposed) setError("멀티플레이 서버에 연결하지 못했습니다.");
+    };
+    setSocket(connection);
+    return () => {
+      disposed = true;
+      connection.close();
+    };
+  }, [session.roomId, token]);
+
+  function sendAction(action: "HIT" | "STAND") {
+    if (!socket || !isMyTurn) return;
+    socket.send(JSON.stringify({ event: "session.action", data: { sessionId: session.id, action } }));
+  }
+
+  const isFinished = state.phase === "FINISHED";
+
+  function returnToRoom() {
+    if (socket) {
+      socket.close();
+    }
+    onBackToRoom();
+  }
+
+  return (
+    <main className="game-layout">
+      <Header nickname={user.nickname} onHome={isFinished ? returnToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={isFinished ? returnToRoom : () => undefined} />
+      <section className="table-card">
+        <div className="table-header">
+          <div><p className="eyebrow">MULTIPLAYER BLACKJACK</p><h2>{state.phase === "FINISHED" ? multiplayerResultLabel(state) : isMyTurn ? "당신의 차례입니다" : "다른 플레이어의 차례입니다"}</h2></div>
+          {isFinished && <button className="secondary-button" onClick={returnToRoom}>게임룸으로 복귀</button>}
+        </div>
+        <Hand title="DEALER" cards={state.dealerHand} />
+        {state.players.map((player, index) => <div className="multiplayer-hand" key={player.userId}><Hand title={`PLAYER ${index + 1}${player.userId === user.id ? " (YOU)" : ""}`} cards={player.hand} /><small>{player.result ? playerOutcomeLabel(player.result) : index === state.activePlayerIndex ? "진행 중" : player.stood ? "완료" : "대기 중"}</small></div>)}
+        <div className="action-bar"><button className="secondary-button" onClick={() => sendAction("HIT")} disabled={!isMyTurn}>HIT</button><button className="primary-button" onClick={() => sendAction("STAND")} disabled={!isMyTurn}>STAND</button></div>
+        {error && <p className="error-message">{error}</p>}
+      </section>
+      <Rules />
+    </main>
+  );
+}
+
+function GameCard({
+  title,
+  subtitle,
+  color,
+  onClick,
+  disabled,
+}: {
+  title: string;
+  subtitle: string;
+  color: string;
+  onClick?: () => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      className={`game-card ${color}`}
+      onClick={onClick}
+      disabled={disabled}
+    >
+      <span className="game-mark">
+        {title === "블랙잭"
+          ? "A♠ K♣"
+          : title === "오목"
+            ? "● ○"
+            : title === "틱택토"
+              ? "× ○"
+              : "1 8"}
+      </span>
+      <strong>{title}</strong>
+      <small>{subtitle}</small>
+      <em>{disabled ? "준비 중" : "지금 플레이"}</em>
+    </button>
+  );
+}
+function Hand({ title, cards }: { title: string; cards: Card[] }) {
+  const hasHiddenCard = cards.some((card) => card.rank === "?");
+  return (
+    <div className="hand">
+      <div className="hand-title">
+        <span>{title}</span>
+        <span>{cards.length} CARDS</span>
+      </div>
+      <div className="hand-score">
+        합계 <strong>{hasHiddenCard ? "?" : handScore(cards)}</strong>
+      </div>
+      <div className="cards">
+        {cards.map((card, index) => (
+          <div
+            className={`playing-card ${card.suit === "HEARTS" || card.suit === "DIAMONDS" ? "red" : ""}`}
+            key={`${card.suit}-${card.rank}-${index}`}
+          >
+            <span>{card.rank}</span>
+            <small>{suitSymbol(card.suit)}</small>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+function handScore(cards: Card[]) {
+  let score = cards.reduce(
+    (total, card) =>
+      total +
+      (card.rank === "A"
+        ? 11
+        : ["J", "Q", "K"].includes(card.rank)
+          ? 10
+          : Number(card.rank)),
+    0,
+  );
+  let aces = cards.filter((card) => card.rank === "A").length;
+  while (score > 21 && aces > 0) {
+    score -= 10;
+    aces -= 1;
+  }
+  return score;
+}
+function Rules() {
+  return (
+    <section className="rules-panel">
+      <div className="section-title">
+        <h2>게임 방법</h2>
+      </div>
+      <p className="rules-kicker">블랙잭</p>
+      <div className="rules-grid">
+        <div>
+          <strong>목표</strong>
+          <p>내 카드 합계를 21에 가깝게 만들고 딜러보다 높게 맞히세요.</p>
+        </div>
+        <div>
+          <strong>HIT</strong>
+          <p>카드를 한 장 더 받습니다. 21을 넘으면 즉시 패배합니다.</p>
+        </div>
+        <div>
+          <strong>STAND</strong>
+          <p>카드를 더 받지 않고 딜러의 차례로 넘어갑니다.</p>
+        </div>
+        <div>
+          <strong>승리 조건</strong>
+          <p>딜러가 21을 넘거나 내 합계가 더 높으면 승리합니다.</p>
+        </div>
+      </div>
+    </section>
+  );
+}
+function suitSymbol(suit: string) {
+  return (
+    (
+      { CLUBS: "♣", DIAMONDS: "♦", HEARTS: "♥", SPADES: "♠" } as Record<
+        string,
+        string
+      >
+    )[suit] ?? "?"
+  );
+}
+function resultLabel(result?: BlackjackState["result"]) {
+  return result === "PLAYER_WIN"
+    ? "당신의 승리입니다"
+    : result === "DEALER_WIN"
+      ? "딜러가 이겼습니다"
+      : "무승부입니다";
+}
+
+function multiplayerResultLabel(state: MultiplayerBlackjackState) {
+  const winners = state.players
+    .map((player, index) => (player.result === "PLAYER_WIN" ? index + 1 : null))
+    .filter((index): index is number => index !== null);
+  if (winners.length > 0) return `플레이어 ${winners.join(", ")} 승리`;
+  if (state.players.every((player) => player.result === "DRAW")) return "무승부";
+  return "딜러 승리";
+}
+
+function playerOutcomeLabel(result: MultiplayerPlayerState["result"]) {
+  return result === "PLAYER_WIN" ? "승리" : result === "DEALER_WIN" ? "패배" : "무승부";
+}

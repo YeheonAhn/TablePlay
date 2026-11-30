@@ -1,0 +1,184 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  WITHDRAWN
+}
+
+enum GameType {
+  OMOK
+  TIC_TAC_TOE
+  BLACKJACK
+  SEOTDA
+}
+
+enum PlayMode {
+  SINGLE
+  MULTI
+}
+
+enum RoomStatus {
+  WAITING
+  PLAYING
+  CLOSED
+}
+
+enum GameStatus {
+  WAITING
+  PLAYING
+  FINISHED
+}
+
+enum PlayerType {
+  USER
+  COMPUTER
+}
+
+enum GameOutcome {
+  WIN
+  LOSS
+  DRAW
+}
+
+model User {
+  id             String            @id @default(uuid()) @map("user_id") @db.Uuid
+  nickname       String            @db.VarChar(50)
+  email          String            @unique @db.VarChar(255)
+  passwordHash   String?           @map("password_hash") @db.VarChar(255)
+  googleId       String?           @unique @map("google_id") @db.VarChar(255)
+  joinedAt       DateTime          @default(now()) @map("joined_at")
+  accountStatus  AccountStatus     @default(ACTIVE) @map("account_status")
+  hostedRooms    GameRoom[]        @relation("RoomHost")
+  participations RoomParticipant[]
+  players        Player[]          @relation("PlayerUser")
+  records        GameRecord[]
+
+  @@map("users")
+}
+
+model GameRoom {
+  id           String            @id @default(uuid()) @map("room_id") @db.Uuid
+  roomName     String            @map("room_name") @db.VarChar(100)
+  passwordHash String?           @map("password_hash") @db.VarChar(255)
+  gameType     GameType          @map("game_type")
+  roomStatus   RoomStatus        @default(WAITING) @map("room_status")
+  maxCapacity  Int               @default(2) @map("max_capacity")
+  hostId       String            @map("host_id") @db.Uuid
+  createdAt    DateTime          @default(now()) @map("created_at")
+  host         User              @relation("RoomHost", fields: [hostId], references: [id])
+  participants RoomParticipant[]
+  sessions     GameSession[]
+
+  @@index([gameType, roomStatus])
+  @@map("game_rooms")
+}
+
+model RoomParticipant {
+  id       String   @id @default(uuid()) @map("participant_id") @db.Uuid
+  roomId   String   @map("room_id") @db.Uuid
+  userId   String   @map("user_id") @db.Uuid
+  isReady  Boolean  @default(false) @map("is_ready")
+  joinedAt DateTime @default(now()) @map("joined_at")
+  room     GameRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, userId])
+  @@map("room_participants")
+}
+
+model GameSession {
+  id          String       @id @default(uuid()) @map("session_id") @db.Uuid
+  roomId      String?      @map("room_id") @db.Uuid
+  gameType    GameType     @map("game_type")
+  playMode    PlayMode     @map("play_mode")
+  gameStatus  GameStatus   @default(WAITING) @map("game_status")
+  currentTurn Int?         @map("current_turn")
+  state       Json         @default("{}")
+  startTime   DateTime?    @map("start_time")
+  endTime     DateTime?    @map("end_time")
+  room        GameRoom?    @relation(fields: [roomId], references: [id])
+  players     Player[]
+  actions     GameAction[]
+  result      GameResult?
+  records     GameRecord[]
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+
+  @@index([gameStatus, updatedAt])
+  @@map("game_sessions")
+}
+
+model Player {
+  id         String       @id @default(uuid()) @map("player_id") @db.Uuid
+  sessionId  String       @map("session_id") @db.Uuid
+  userId     String?      @map("user_id") @db.Uuid
+  playerType PlayerType   @map("player_type")
+  turnOrder  Int          @map("turn_order")
+  session    GameSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  user       User?        @relation("PlayerUser", fields: [userId], references: [id])
+  actions    GameAction[]
+  wonResults GameResult[] @relation("Winner")
+
+  @@unique([sessionId, turnOrder])
+  @@map("players")
+}
+
+model GameAction {
+  id          String      @id @default(uuid()) @map("action_id") @db.Uuid
+  sessionId   String      @map("session_id") @db.Uuid
+  playerId    String      @map("player_id") @db.Uuid
+  actionType  String      @map("action_type") @db.VarChar(50)
+  payload     Json        @default("{}")
+  actionOrder Int         @map("action_order")
+  isValid     Boolean     @map("is_valid")
+  performedAt DateTime    @default(now()) @map("performed_at")
+  session     GameSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  player      Player      @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, actionOrder])
+  @@map("game_actions")
+}
+
+model GameResult {
+  id             String      @id @default(uuid()) @map("result_id") @db.Uuid
+  sessionId      String      @unique @map("session_id") @db.Uuid
+  winnerPlayerId String?     @map("winner_player_id") @db.Uuid
+  isDraw         Boolean     @default(false) @map("is_draw")
+  endedAt        DateTime    @default(now()) @map("ended_at")
+  session        GameSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  winner         Player?     @relation("Winner", fields: [winnerPlayerId], references: [id])
+
+  @@map("game_results")
+}
+
+model GameRecord {
+  id        String       @id @default(uuid()) @map("record_id") @db.Uuid
+  userId    String       @map("user_id") @db.Uuid
+  sessionId String?      @map("session_id") @db.Uuid
+  gameType  GameType     @map("game_type")
+  playMode  PlayMode     @map("play_mode")
+  outcome   GameOutcome
+  playedAt  DateTime     @default(now()) @map("played_at")
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session   GameSession? @relation(fields: [sessionId], references: [id])
+
+  @@index([userId, gameType, playedAt])
+  @@map("game_records")
+}
+
+model RuleGuide {
+  id               String   @id @default(uuid()) @map("rule_guide_id") @db.Uuid
+  gameType         GameType @unique @map("game_type")
+  basicRule        String   @map("basic_rule")
+  winCondition     String   @map("win_condition")
+  availableActions Json     @default("[]") @map("available_actions")
+
+  @@map("rule_guides")
+}
