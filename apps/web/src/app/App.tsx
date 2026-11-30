@@ -289,7 +289,7 @@ export function App() {
       />
     );
   if (view === "lobby")
-    return <Lobby token={token} user={user} initialRoomId={lobbyRoomId} onHome={() => { setLobbyRoomId(null); setView("home"); }} onSessionStarted={(nextSession) => { setLobbyRoomId(null); setMultiplayerSession(nextSession); setView("multiplayer"); }} />;
+    return <Lobby token={token} user={user} initialRoomId={lobbyRoomId} onHome={() => { setLobbyRoomId(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onSessionStarted={(nextSession) => { setLobbyRoomId(null); setMultiplayerSession(nextSession); setView("multiplayer"); }} />;
   if (view === "multiplayer" && multiplayerSession)
     return <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
   if (view === "blackjack" && session) {
@@ -604,12 +604,16 @@ function Lobby({
   user,
   initialRoomId,
   onHome,
+  onRecords,
+  onProfile,
   onSessionStarted,
 }: {
   token: string;
   user: User;
   initialRoomId: string | null;
   onHome: () => void;
+  onRecords: () => void;
+  onProfile: () => void;
   onSessionStarted: (session: MultiplayerSession) => void;
 }) {
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -739,8 +743,8 @@ function Lobby({
       <Header
         nickname={user.nickname}
         onHome={onHome}
-        onRecords={() => undefined}
-        onProfile={() => undefined}
+        onRecords={onRecords}
+        onProfile={onProfile}
         onLogout={onHome}
       />
       <section className="profile-card lobby-card">
