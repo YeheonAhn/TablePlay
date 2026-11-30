@@ -3,6 +3,7 @@ services:
     name: tableplay-backend
     runtime: node
     plan: free
+    region: singapore
     buildCommand: npm ci && npx prisma generate --schema=prisma/schema.prisma && npx prisma migrate deploy --schema=prisma/schema.prisma && npm run build --workspace @tableplay/server
     startCommand: npm run start --workspace @tableplay/server
     healthCheckPath: /api/health
