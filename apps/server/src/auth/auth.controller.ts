@@ -31,8 +31,14 @@ export class AuthController {
   }
 
   @Get('google/callback')
-  googleCallback(@Query('code') code = '', @Query('state') state = '') {
-    return this.authService.loginWithGoogle(code, state);
+  @Redirect()
+  async googleCallback(@Query('code') code = '', @Query('state') state = '') {
+    const result = await this.authService.loginWithGoogle(code, state);
+    const frontendOrigin = process.env.FRONTEND_ORIGIN?.trim() || 'http://localhost:5173';
+    return {
+      url: `${frontendOrigin}/#google_token=${encodeURIComponent(result.accessToken)}`,
+      statusCode: 302,
+    };
   }
 
   @Get('me')

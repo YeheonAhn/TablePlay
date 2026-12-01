@@ -53,6 +53,17 @@ function readStored<T>(key: string): T | null {
   }
 }
 
+function getInitialToken() {
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  const googleToken = hash.get("google_token");
+  if (googleToken) {
+    localStorage.setItem(TOKEN_KEY, googleToken);
+    window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
+    return googleToken;
+  }
+  return localStorage.getItem(TOKEN_KEY);
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -78,9 +89,7 @@ async function request<T>(
 }
 
 export function App() {
-  const [token, setToken] = useState<string | null>(() =>
-    localStorage.getItem(TOKEN_KEY),
-  );
+  const [token, setToken] = useState<string | null>(() => getInitialToken());
   const [user, setUser] = useState<User | null>(null);
   const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
@@ -151,6 +160,10 @@ export function App() {
     } finally {
       setLoading(false);
     }
+  }
+
+  function startGoogleAuth() {
+    window.location.assign(`${API_BASE_URL}/auth/google`);
   }
 
   async function startBlackjack() {
@@ -252,6 +265,9 @@ export function App() {
               : authMode === "login"
                 ? "로그인"
                 : "회원가입"}
+          </button>
+          <button className="secondary-button" type="button" onClick={startGoogleAuth}>
+            {authMode === "login" ? "Google로 로그인" : "Google로 회원가입"}
           </button>
           <button
             className="text-button"
