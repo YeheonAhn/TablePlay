@@ -4,6 +4,7 @@ import { AuthenticatedRequest } from '../auth/auth.types';
 import { GameSessionsService } from './game-sessions.service';
 import { BlackjackAction } from '../games/blackjack/blackjack.types';
 import { OmokAction } from '../games/omok/omok.types';
+import { SeotdaBetAction } from '../games/seotda/seotda.types';
 
 @Controller('game-sessions')
 @UseGuards(AuthGuard)
@@ -23,7 +24,7 @@ export class GameSessionsController {
   applyAction(
     @Param('sessionId') sessionId: string,
     @Req() request: AuthenticatedRequest,
-    @Body() body: { action?: BlackjackAction; row?: number; column?: number; cell?: number },
+    @Body() body: { action?: BlackjackAction | SeotdaBetAction; row?: number; column?: number; cell?: number; cardIndex?: number },
   ) {
     if (typeof body.row === 'number' && typeof body.column === 'number') {
       return this.gameSessionsService.applyOmokAction(
@@ -34,6 +35,9 @@ export class GameSessionsController {
     }
     if (typeof body.cell === 'number') {
       return this.gameSessionsService.applyTicTacToeAction(sessionId, request.user!.id, body.cell);
+    }
+    if (['HALF', 'CALL', 'DIE', 'SELECT_CARD'].includes(body.action ?? '')) {
+      return this.gameSessionsService.applySeotdaAction(sessionId, request.user!.id, body.action as SeotdaBetAction, body.cardIndex);
     }
     return this.gameSessionsService.applyBlackjackAction(sessionId, request.user!.id, body.action as BlackjackAction);
   }

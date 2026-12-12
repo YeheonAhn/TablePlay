@@ -13,6 +13,9 @@ import { OMOK_TURN_LIMIT_MS, OmokAction, OmokState } from '../games/omok/omok.ty
 import { TicTacToeAi } from '../games/tic-tac-toe/tic-tac-toe.ai';
 import { TicTacToeEngine } from '../games/tic-tac-toe/tic-tac-toe.engine';
 import { TicTacToeState } from '../games/tic-tac-toe/tic-tac-toe.types';
+import { SeotdaBetAction, SeotdaSnapshot, SeotdaState } from '../games/seotda/seotda.types';
+import { SeotdaEngine } from '../games/seotda/seotda.engine';
+import { SutdaAi } from '../games/seotda/seotda.ai';
 
 const TIC_TAC_TOE_TURN_LIMIT_MS = 10_000;
 
@@ -32,9 +35,11 @@ export class GameSessionsService {
     if (input.playMode === PlayMode.MULTI && !input.roomId) {
       throw new BadRequestException('A room is required for multiplayer sessions.');
     }
+    if (input.gameType === GameType.SEOTDA && input.playMode === PlayMode.SINGLE) return this.startSingleSeotda(userId);
     if (input.playMode === PlayMode.MULTI) {
       if (input.gameType === GameType.OMOK) return this.startMultiplayerOmok(input.roomId!);
       if (input.gameType === GameType.TIC_TAC_TOE) return this.startMultiplayerTicTacToe(input.roomId!);
+      if (input.gameType === GameType.SEOTDA) return this.startMultiplayerSeotda(input.roomId!);
       return this.startMultiplayerBlackjack(input.roomId!);
     }
 
@@ -115,6 +120,37 @@ export class GameSessionsService {
 
     if (initialFinished) await this.recordFinishedSession(sessionId);
     return this.getSession(sessionId);
+  }
+
+  private async startSingleSeotda(userId: string) {
+    await this.prisma.seotdaBankroll.upsert({ where: { id: 1 }, update: {}, create: { id: 1, singleAiPoints: 10_000 } });
+    const engine = new SeotdaEngine([{ userId, playerType: 'USER' }, { userId: null, playerType: 'COMPUTER' }]);
+    const session = await this.prisma.gameSession.create({
+      data: {
+        gameType: GameType.SEOTDA, playMode: PlayMode.SINGLE, gameStatus: GameStatus.PLAYING, currentTurn: 1,
+        state: engine.getSnapshot() as unknown as Prisma.InputJsonValue,
+        players: { create: [{ userId, playerType: 'USER', turnOrder: 1 }, { playerType: 'COMPUTER', turnOrder: 2 }] },
+      },
+    });
+    return this.getSession(session.id);
+  }
+
+  async startMultiplayerSeotda(roomId: string) {
+    const room = await this.prisma.gameRoom.findUnique({ where: { id: roomId }, include: { participants: { orderBy: { joinedAt: 'asc' } } } });
+    if (!room) throw new NotFoundException('Room not found.');
+    if (room.gameType !== GameType.SEOTDA) throw new BadRequestException('This room is not a Seotda room.');
+    if (room.participants.length !== 2 || room.participants.some((participant) => !participant.isReady)) throw new ConflictException('Two ready players are required.');
+    const existing = await this.prisma.gameSession.findFirst({ where: { roomId, gameStatus: { in: [GameStatus.WAITING, GameStatus.PLAYING] } }, orderBy: { updatedAt: 'desc' } });
+    if (existing) return this.getSession(existing.id);
+    const engine = new SeotdaEngine(room.participants.map((participant) => ({ userId: participant.userId, playerType: 'USER' as const })));
+    const session = await this.prisma.gameSession.create({
+      data: {
+        gameType: GameType.SEOTDA, playMode: PlayMode.MULTI, roomId, gameStatus: GameStatus.PLAYING, currentTurn: 1,
+        state: engine.getSnapshot() as unknown as Prisma.InputJsonValue,
+        players: { create: room.participants.map((participant, index) => ({ userId: participant.userId, playerType: 'USER' as const, turnOrder: index + 1 })) },
+      },
+    });
+    return this.getSession(session.id);
   }
 
   async startMultiplayerBlackjack(roomId: string) {
@@ -244,6 +280,114 @@ export class GameSessionsService {
       },
     });
     return this.getSession(session.id);
+  }
+
+  async applySeotdaAction(sessionId: string, userId: string, action: SeotdaBetAction, cardIndex?: number) {
+    if (!['HALF', 'CALL', 'DIE', 'SELECT_CARD'].includes(action)) throw new BadRequestException('Unsupported Seotda action.');
+    const session = await this.prisma.gameSession.findUnique({ where: { id: sessionId }, include: { players: true } });
+    if (!session) throw new NotFoundException('Game session not found.');
+    if (session.gameType !== GameType.SEOTDA) throw new BadRequestException('Session is not Seotda.');
+    const player = session.players.find((candidate) => candidate.userId === userId);
+    if (!player) throw new ConflictException('User is not a Seotda player.');
+    const snapshot = session.state as unknown as SeotdaSnapshot;
+    const currentPlayer = snapshot.state.players[snapshot.state.activePlayerIndex];
+    if (currentPlayer.userId !== userId) throw new ConflictException('It is not your turn.');
+    if (action === 'SELECT_CARD') {
+      if (typeof cardIndex !== 'number') throw new BadRequestException('An open card must be selected.');
+      const engine = SeotdaEngine.fromSnapshot(snapshot);
+      try { engine.selectOpenCard(cardIndex); } catch (error) { throw new ConflictException(error instanceof Error ? error.message : 'Invalid open card.'); }
+      let nextSnapshot = engine.getSnapshot();
+      if (session.playMode === PlayMode.SINGLE && nextSnapshot.state.phase === 'OPEN_CARD_SELECTION' && nextSnapshot.state.activePlayerIndex === 1) {
+        engine.selectOpenCard(this.chooseAiOpenCard(nextSnapshot.state));
+        nextSnapshot = engine.getSnapshot();
+      }
+      const updated = await this.prisma.gameSession.update({ where: { id: sessionId }, data: { state: nextSnapshot as unknown as Prisma.InputJsonValue, currentTurn: nextSnapshot.state.activePlayerIndex + 1 }, include: { players: true } });
+      return this.getSession(updated.id);
+    }
+    const amount = this.seotdaBetAmount(snapshot.state, action);
+    if (amount > 0) await this.assertSeotdaPointsAvailable(userId, session.playMode, currentPlayer.contribution, amount);
+    const engine = SeotdaEngine.fromSnapshot(snapshot);
+    try { engine.applyAction(action); } catch (error) { throw new ConflictException(error instanceof Error ? error.message : 'Invalid Seotda action.'); }
+    const nextSnapshot = engine.getSnapshot();
+    const nextStatus = nextSnapshot.state.phase === 'FINISHED' ? GameStatus.FINISHED : GameStatus.PLAYING;
+    const updatedSession = await this.prisma.gameSession.update({ where: { id: sessionId }, data: { state: nextSnapshot as unknown as Prisma.InputJsonValue, gameStatus: nextStatus, currentTurn: nextStatus === GameStatus.FINISHED ? null : nextSnapshot.state.activePlayerIndex + 1, endTime: nextStatus === GameStatus.FINISHED ? new Date() : undefined }, include: { players: true } });
+    if (nextStatus === GameStatus.FINISHED) {
+      await this.settleSeotda(session.playMode, updatedSession.state as unknown as SeotdaSnapshot, session.players);
+      if (session.roomId) await this.resetRoomReadyState(session.roomId);
+    }
+    if (session.playMode === PlayMode.SINGLE && nextSnapshot.state.phase !== 'FINISHED') {
+      const ai = nextSnapshot.state.players.find((candidate) => candidate.playerType === 'COMPUTER');
+      if (ai && nextSnapshot.state.players[nextSnapshot.state.activePlayerIndex].playerType === 'COMPUTER') {
+        const aiAction = SutdaAi.chooseAction(nextSnapshot.state);
+        return this.applySeotdaAiAction(updatedSession.id, aiAction);
+      }
+    }
+    return this.getSession(sessionId);
+  }
+
+  private chooseAiOpenCard(state: SeotdaState) {
+    const ai = state.players[state.activePlayerIndex];
+    return ai.cards[1].month > ai.cards[0].month ? 1 : 0;
+  }
+
+  private async applySeotdaAiAction(sessionId: string, action: SeotdaBetAction) {
+    const session = await this.prisma.gameSession.findUnique({ where: { id: sessionId }, include: { players: true } });
+    if (!session) throw new NotFoundException('Game session not found.');
+    const snapshot = session.state as unknown as SeotdaSnapshot;
+    const ai = snapshot.state.players.find((candidate) => candidate.playerType === 'COMPUTER');
+    if (!ai) return this.getSession(sessionId);
+    const amount = this.seotdaBetAmount(snapshot.state, action);
+    const bankroll = await this.prisma.seotdaBankroll.findUnique({ where: { id: 1 } });
+    if (bankroll && bankroll.singleAiPoints - ai.contribution < amount) action = 'DIE';
+    const engine = SeotdaEngine.fromSnapshot(snapshot);
+    engine.applyAction(action);
+    const nextSnapshot = engine.getSnapshot();
+    const nextStatus = nextSnapshot.state.phase === 'FINISHED' ? GameStatus.FINISHED : GameStatus.PLAYING;
+    const updatedSession = await this.prisma.gameSession.update({ where: { id: sessionId }, data: { state: nextSnapshot as unknown as Prisma.InputJsonValue, gameStatus: nextStatus, currentTurn: nextStatus === GameStatus.FINISHED ? null : nextSnapshot.state.activePlayerIndex + 1, endTime: nextStatus === GameStatus.FINISHED ? new Date() : undefined }, include: { players: true } });
+    if (nextStatus === GameStatus.FINISHED) await this.settleSeotda(session.playMode, updatedSession.state as unknown as SeotdaSnapshot, session.players);
+    return this.getSession(sessionId);
+  }
+
+  private seotdaBetAmount(state: SeotdaState, action: SeotdaBetAction) {
+    if (action === 'DIE') return 0;
+    const player = state.players[state.activePlayerIndex];
+    const target = action === 'CALL' ? state.currentBet : state.bettingRound === 1 ? 50 : Math.max(state.currentBet * 2, Math.ceil(state.pot / 2));
+    return Math.max(0, target - player.contribution);
+  }
+
+  private async assertSeotdaPointsAvailable(userId: string, mode: PlayMode, contribution: number, amount: number) {
+    if (mode === PlayMode.SINGLE) {
+      const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { singleSeotdaPoints: true } });
+      if (!user || user.singleSeotdaPoints - contribution < amount) throw new ConflictException('Not enough Seotda points.');
+      return;
+    }
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { multiSeotdaPoints: true } });
+    if (!user || user.multiSeotdaPoints - contribution < amount) throw new ConflictException('Not enough Seotda points.');
+  }
+
+  private async settleSeotda(mode: PlayMode, snapshot: SeotdaSnapshot, players: { userId: string | null }[]) {
+    const winner = snapshot.state.winnerIndex;
+    await this.prisma.$transaction(async (transaction) => {
+      for (const [index, player] of snapshot.state.players.entries()) {
+        if (!player.userId) {
+          const aiDelta = winner === undefined ? 0 : winner === index ? snapshot.state.pot - player.contribution : -player.contribution;
+          const bank = await transaction.seotdaBankroll.upsert({ where: { id: 1 }, update: {}, create: { id: 1, singleAiPoints: 10_000 } });
+          const nextAiPoints = bank.singleAiPoints + aiDelta;
+          await transaction.seotdaBankroll.update({ where: { id: 1 }, data: { singleAiPoints: nextAiPoints <= 0 ? 10_000 : nextAiPoints } });
+          continue;
+        }
+        const delta = winner === undefined ? 0 : winner === index ? snapshot.state.pot - player.contribution : -player.contribution;
+        if (mode === PlayMode.SINGLE) {
+          const user = await transaction.user.findUnique({ where: { id: player.userId }, select: { singleSeotdaPoints: true } });
+          const next = (user?.singleSeotdaPoints ?? 0) + delta;
+          await transaction.user.update({ where: { id: player.userId }, data: { singleSeotdaPoints: next <= 0 ? 10_000 : next } });
+        } else {
+          const user = await transaction.user.findUnique({ where: { id: player.userId }, select: { multiSeotdaPoints: true } });
+          const next = (user?.multiSeotdaPoints ?? 0) + delta;
+          await transaction.user.update({ where: { id: player.userId }, data: { multiSeotdaPoints: next <= 0 ? 10_000 : next } });
+        }
+      }
+    });
   }
 
   async applyBlackjackAction(sessionId: string, userId: string, action: BlackjackAction) {
@@ -627,6 +771,10 @@ export class GameSessionsService {
   }
 
   private toPublicSession<T extends { gameType: GameType; state: Prisma.JsonValue }>(session: T) {
+    if (session.gameType === GameType.SEOTDA) {
+      const snapshot = session.state as unknown as SeotdaSnapshot;
+      return { ...session, state: snapshot.state };
+    }
     if (session.gameType !== GameType.BLACKJACK) return session;
 
     if ('playMode' in session && session.playMode === PlayMode.MULTI) {

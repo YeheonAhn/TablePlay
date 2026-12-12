@@ -1,0 +1,3 @@
+ALTER TABLE "users"
+ADD COLUMN "single_seotda_points" INTEGER NOT NULL DEFAULT 10000,
+ADD COLUMN "multi_seotda_points" INTEGER NOT NULL DEFAULT 10000;

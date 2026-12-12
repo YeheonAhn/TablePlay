@@ -28,7 +28,13 @@ export class UsersService {
     return this.prisma.user.update({
       where: { id: userId },
       data: { nickname: normalizedNickname },
-      select: { id: true, email: true, nickname: true },
+      select: {
+        id: true,
+        email: true,
+        nickname: true,
+        singleSeotdaPoints: true,
+        multiSeotdaPoints: true,
+      },
     });
   }
 

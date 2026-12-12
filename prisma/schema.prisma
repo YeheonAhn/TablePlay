@@ -59,6 +59,8 @@ model User {
   email          String            @unique @db.VarChar(255)
   passwordHash   String?           @map("password_hash") @db.VarChar(255)
   googleId       String?           @unique @map("google_id") @db.VarChar(255)
+  singleSeotdaPoints Int            @default(10000) @map("single_seotda_points")
+  multiSeotdaPoints  Int            @default(10000) @map("multi_seotda_points")
   joinedAt       DateTime          @default(now()) @map("joined_at")
   accountStatus  AccountStatus     @default(ACTIVE) @map("account_status")
   hostedRooms    GameRoom[]        @relation("RoomHost")
@@ -67,6 +69,13 @@ model User {
   records        GameRecord[]
 
   @@map("users")
+}
+
+model SeotdaBankroll {
+  id             Int @id @default(1)
+  singleAiPoints Int @default(10000) @map("single_ai_points")
+
+  @@map("seotda_bankroll")
 }
 
 model GameRoom {

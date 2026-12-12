@@ -142,7 +142,13 @@ export class AuthService {
   }
 
   private toPublicUser(user: User): AuthenticatedUser {
-    return { id: user.id, email: user.email, nickname: user.nickname };
+    return {
+      id: user.id,
+      email: user.email,
+      nickname: user.nickname,
+      singleSeotdaPoints: user.singleSeotdaPoints,
+      multiSeotdaPoints: user.multiSeotdaPoints,
+    };
   }
 
   private validateCredentials(email: string, nickname: string, password: string) {

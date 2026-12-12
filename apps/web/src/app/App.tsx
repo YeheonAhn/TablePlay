@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
 
 type Card = { suit: string; rank: string };
-type User = { id: string; email: string; nickname: string };
+type User = { id: string; email: string; nickname: string; singleSeotdaPoints: number; multiSeotdaPoints: number };
 type RecordItem = {
   id: string;
   gameType: string;
@@ -43,8 +43,12 @@ type TicTacToeState = {
   lastMove?: number;
   turnDeadlineAt?: string;
 };
+type SeotdaCard = { month: number; suit: "SPADE" | "DIAMOND"; gwang: boolean };
+type SeotdaHand = { name: string; rank: number; strength: string; selectedCardIndexes: [number, number]; special?: "AMHAENG_EOSA" | "DDAENGJABI" | "GUSA"; specialDescription?: string };
+type SeotdaPlayerState = { userId: string | null; playerType: "USER" | "COMPUTER"; cards: SeotdaCard[]; openCardIndex: number; contribution: number; folded: boolean; lastAction?: "HALF" | "CALL" | "DIE"; hand?: SeotdaHand };
+type SeotdaState = { phase: "OPEN_CARD_SELECTION" | "INITIAL_BETTING" | "FINAL_BETTING" | "FINISHED"; bettingRound: 1 | 2; activePlayerIndex: number; pot: number; currentBet: number; players: SeotdaPlayerState[]; result?: "PLAYER_WIN" | "AI_WIN" | "DRAW"; winnerIndex?: number; finishReason?: "FOLD" | "SHOWDOWN" };
 type SessionPlayer = { userId: string | null; playerType: "USER" | "COMPUTER"; turnOrder: number; stoneColor?: "BLACK" | "WHITE" };
-type Session = { id: string; gameType: string; state: BlackjackState | OmokState | TicTacToeState; players: SessionPlayer[] };
+type Session = { id: string; gameType: string; state: BlackjackState | OmokState | TicTacToeState | SeotdaState; players: SessionPlayer[] };
 type MultiplayerPlayerState = { userId: string; hand: Card[]; stood: boolean; result?: "PLAYER_WIN" | "DEALER_WIN" | "DRAW" };
 type MultiplayerBlackjackState = {
   players: MultiplayerPlayerState[];
@@ -55,8 +59,9 @@ type MultiplayerBlackjackState = {
 type MultiplayerBlackjackSession = { id: string; roomId: string; gameType: "BLACKJACK"; state: MultiplayerBlackjackState; players: SessionPlayer[] };
 type MultiplayerOmokSession = { id: string; roomId: string; gameType: "OMOK"; state: OmokState; players: SessionPlayer[] };
 type MultiplayerTicTacToeSession = { id: string; roomId: string; gameType: "TIC_TAC_TOE"; state: TicTacToeState; players: SessionPlayer[] };
-type MultiplayerSession = MultiplayerBlackjackSession | MultiplayerOmokSession | MultiplayerTicTacToeSession;
-type View = "home" | "blackjack" | "omok" | "tictactoe" | "multiplayer" | "lobby" | "mypage" | "records";
+type MultiplayerSeotdaSession = { id: string; roomId: string; gameType: "SEOTDA"; state: SeotdaState; players: SessionPlayer[] };
+type MultiplayerSession = MultiplayerBlackjackSession | MultiplayerOmokSession | MultiplayerTicTacToeSession | MultiplayerSeotdaSession;
+type View = "home" | "blackjack" | "omok" | "tictactoe" | "seotda" | "multiplayer" | "lobby" | "mypage" | "records";
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://localhost:3000/api";
 const WS_BASE_URL = import.meta.env.VITE_WS_BASE_URL ?? "ws://localhost:3000";
@@ -256,6 +261,18 @@ export function App() {
     }
   }
 
+  async function startSeotda() {
+    if (!token) return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(await request<Session>("/game-sessions", { method: "POST", body: JSON.stringify({ gameType: "SEOTDA", playMode: "SINGLE" }) }, token));
+      setView("seotda");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "섯다를 시작하지 못했습니다.");
+    } finally { setLoading(false); }
+  }
+
   async function sendAction(action: "HIT" | "STAND") {
     if (!token || !session) return;
     setLoading(true);
@@ -312,6 +329,23 @@ export function App() {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function sendSeotdaAction(action: "HALF" | "CALL" | "DIE" | "SELECT_CARD", cardIndex?: number) {
+    if (!token || !session || session.gameType !== "SEOTDA") return;
+    setLoading(true);
+    setError("");
+    try {
+      const nextSession = await request<Session>(`/game-sessions/${session.id}/actions`, { method: "POST", body: JSON.stringify({ action, cardIndex }) }, token);
+      setSession(nextSession);
+      if ((nextSession.state as SeotdaState).phase === "FINISHED") setUser(await request<User>("/auth/me", {}, token));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "섯다 배팅을 처리하지 못했습니다.");
+    } finally { setLoading(false); }
+  }
+
+  async function refreshCurrentUser() {
+    if (token) setUser(await request<User>("/auth/me", {}, token));
   }
 
   if (!token || !user)
@@ -409,15 +443,20 @@ export function App() {
       ? <MultiplayerOmok token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />
       : multiplayerSession.gameType === "TIC_TAC_TOE"
         ? <MultiplayerTicTacToe token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />
-        : <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
+        : multiplayerSession.gameType === "SEOTDA"
+          ? <MultiplayerSeotda token={token} user={user} session={multiplayerSession} onPointsChanged={refreshCurrentUser} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />
+          : <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
   if (view === "omok" && session && session.gameType === "OMOK") {
     const omokState = session.state as OmokState;
     const player = session.players.find((candidate) => candidate.userId === user.id);
-    return <OmokBoardScreen state={omokState} playerColor={player?.stoneColor} loading={loading} error={error} onMove={sendOmokMove} onNewGame={startOmok} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} />;
+    return <OmokBoardScreen state={omokState} playerColor={player?.stoneColor} loading={loading} error={error} onMove={sendOmokMove} onNewGame={startOmok} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} points={user} />;
   }
   if (view === "tictactoe" && session && session.gameType === "TIC_TAC_TOE") {
     const ticTacToeState = session.state as TicTacToeState;
-    return <TicTacToeScreen state={ticTacToeState} loading={loading} error={error} onMove={sendTicTacToeMove} onNewGame={startTicTacToe} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} />;
+    return <TicTacToeScreen state={ticTacToeState} loading={loading} error={error} onMove={sendTicTacToeMove} onNewGame={startTicTacToe} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} points={user} />;
+  }
+  if (view === "seotda" && session && session.gameType === "SEOTDA") {
+    return <SeotdaScreen state={session.state as SeotdaState} user={user} loading={loading} error={error} onAction={sendSeotdaAction} onNewGame={startSeotda} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} />;
   }
   if (view === "blackjack" && session && session.gameType === "BLACKJACK") {
     const blackjackState = session.state as BlackjackState;
@@ -426,6 +465,7 @@ export function App() {
       <main className="game-layout">
         <Header
           nickname={user.nickname}
+          points={user}
           onHome={() => {
             setView("home");
             setSession(null);
@@ -480,11 +520,13 @@ export function App() {
   return (
     <Home
       nickname={user.nickname}
+      points={user}
       loading={loading}
       error={error}
       onStart={startBlackjack}
       onOmok={startOmok}
       onTicTacToe={startTicTacToe}
+      onSeotda={startSeotda}
       onLobby={() => setView("lobby")}
       onRecords={() => setView("records")}
       onProfile={() => setView("mypage")}
@@ -495,22 +537,26 @@ export function App() {
 
 function Home({
   nickname,
+  points,
   loading,
   error,
   onStart,
   onOmok,
   onTicTacToe,
+  onSeotda,
   onLobby,
   onRecords,
   onProfile,
   onLogout,
 }: {
   nickname: string;
+  points: Pick<User, "singleSeotdaPoints" | "multiSeotdaPoints">;
   loading: boolean;
   error: string;
   onStart: () => void;
   onOmok: () => void;
   onTicTacToe: () => void;
+  onSeotda: () => void;
   onLobby: () => void;
   onRecords: () => void;
   onProfile: () => void;
@@ -520,6 +566,7 @@ function Home({
     <main className="home-layout">
       <Header
         nickname={nickname}
+        points={points}
         onHome={() => undefined}
         onRecords={onRecords}
         onProfile={onProfile}
@@ -566,11 +613,10 @@ function Home({
             title="섯다"
             subtitle="패를 비교해요"
             color="purple"
-            disabled
+            onClick={onSeotda}
           />
         </div>
       </section>
-      <Rules />
       {error && <p className="error-message page-error">{error}</p>}
       {loading && (
         <p className="loading-label">테이블을 준비하고 있습니다...</p>
@@ -581,12 +627,14 @@ function Home({
 }
 function Header({
   nickname,
+  points,
   onHome,
   onRecords,
   onProfile,
   onLogout,
 }: {
   nickname: string;
+  points?: Pick<User, "singleSeotdaPoints" | "multiSeotdaPoints">;
   onHome: () => void;
   onRecords: () => void;
   onProfile: () => void;
@@ -598,6 +646,7 @@ function Header({
         TABLEPLAY<small>우리끼리 즐기는 작은 게임 세상</small>
       </button>
       <nav>
+        {points && <span className="seotda-points">섯다 싱글 {points.singleSeotdaPoints.toLocaleString()} / 멀티 {points.multiSeotdaPoints.toLocaleString()}</span>}
         <button onClick={onRecords}>전적</button>
         <button onClick={onProfile}>마이페이지</button>
         <button className="logout-button" onClick={onLogout}>
@@ -653,6 +702,7 @@ function MyPage({
     <main className="simple-page">
       <Header
         nickname={user.nickname}
+        points={user}
         onHome={onHome}
         onRecords={onRecords}
         onProfile={() => undefined}
@@ -968,6 +1018,102 @@ function gameTypeLabel(gameType: string) {
   return ({ BLACKJACK: "블랙잭", OMOK: "오목", TIC_TAC_TOE: "틱택토", SEOTDA: "섯다" } as Record<string, string>)[gameType] ?? gameType;
 }
 
+function SeotdaScreen({
+  state,
+  user,
+  loading,
+  error,
+  onAction,
+  onNewGame,
+  onHome,
+  onRecords,
+  onProfile,
+  onLogout,
+}: {
+  state: SeotdaState;
+  user: User;
+  loading: boolean;
+  error: string;
+  onAction: (action: "HALF" | "CALL" | "DIE" | "SELECT_CARD", cardIndex?: number) => void;
+  onNewGame: () => void;
+  onHome: () => void;
+  onRecords: () => void;
+  onProfile: () => void;
+  onLogout: () => void;
+}) {
+  const player = state.players[0];
+  const isMyTurn = state.phase !== "FINISHED" && state.activePlayerIndex === 0;
+  const isSelectingOpenCard = state.phase === "OPEN_CARD_SELECTION" && isMyTurn;
+  return (
+    <main className="game-layout seotda-layout">
+      <Header nickname={user.nickname} points={user} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
+      <section className="table-card seotda-table-card">
+        <div className="table-header"><div><p className="eyebrow">SEOTDA / SINGLE PLAYER</p><h2>{seotdaResultLabel(state)}</h2></div><strong>판돈 {state.pot.toLocaleString()}P</strong></div>
+        <div className="seotda-hand-row"><SeotdaHandView title="내 패" player={player} revealAll onSelect={isSelectingOpenCard && !loading ? (index) => onAction("SELECT_CARD", index) : undefined} /><SeotdaHandView title="AI 공개 패" player={state.players[1]} revealAll={state.phase === "FINISHED"} /></div>
+        {state.phase === "OPEN_CARD_SELECTION" && <p className="seotda-selection-help">공개할 카드 한 장을 선택하세요.</p>}
+        {state.phase !== "FINISHED" && state.phase !== "OPEN_CARD_SELECTION" && <div className="seotda-betting"><p>{isMyTurn ? "당신의 배팅 차례입니다." : "AI가 판단 중입니다."} 현재 콜 금액: {state.currentBet.toLocaleString()}P</p><div className="action-bar"><button className="primary-button" disabled={!isMyTurn || loading} onClick={() => onAction("HALF")}>하프</button><button className="secondary-button" disabled={!isMyTurn || loading || state.bettingRound === 1} onClick={() => onAction("CALL")}>콜</button><button className="secondary-button" disabled={!isMyTurn || loading} onClick={() => onAction("DIE")}>다이</button></div></div>}
+        {state.phase === "FINISHED" && <button className="primary-button" onClick={onNewGame}>새 게임</button>}
+        {error && <p className="error-message">{error}</p>}
+      </section>
+      <SeotdaRulesPanel currentHand={player.hand} />
+    </main>
+  );
+}
+
+function MultiplayerSeotda({ token, user, session, onPointsChanged, onBackToRoom }: { token: string; user: User; session: MultiplayerSeotdaSession; onPointsChanged: () => Promise<void>; onBackToRoom: () => void }) {
+  const [state, setState] = useState(session.state);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
+  const [error, setError] = useState("");
+  const playerIndex = session.players.findIndex((player) => player.userId === user.id);
+  const player = state.players[playerIndex];
+  const isMyTurn = state.phase !== "FINISHED" && state.activePlayerIndex === playerIndex;
+  useEffect(() => {
+    let disposed = false;
+    let connected = false;
+    const connection = new WebSocket(`${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`);
+    connection.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { event: string; data: MultiplayerSeotdaSession };
+      if (message.event === "connected") { connected = true; connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } })); }
+      if (message.event === "session.updated") { setState(message.data.state); if (message.data.state.phase === "FINISHED") void onPointsChanged(); }
+    };
+    connection.onerror = () => { if (!disposed && !connected) setError("멀티플레이 서버에 연결하지 못했습니다."); };
+    setSocket(connection);
+    return () => { disposed = true; connection.close(); };
+  }, [session.roomId, token]);
+  function sendAction(action: "HALF" | "CALL" | "DIE" | "SELECT_CARD", cardIndex?: number) { if (socket && isMyTurn) socket.send(JSON.stringify({ event: "session.action", data: { sessionId: session.id, action, cardIndex } })); }
+  return (
+    <main className="game-layout seotda-layout">
+      <Header nickname={user.nickname} points={user} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
+      <section className="table-card seotda-table-card">
+        <div className="table-header"><div><p className="eyebrow">SEOTDA / MULTIPLAYER</p><h2>{seotdaResultLabel(state, playerIndex)}</h2></div><strong>판돈 {state.pot.toLocaleString()}P</strong></div>
+        <div className="seotda-hand-row">{state.players.map((candidate, index) => <SeotdaHandView key={candidate.userId ?? index} title={candidate.userId === user.id ? "내 패" : `상대 패 ${index + 1}`} player={candidate} revealAll={candidate.userId === user.id || state.phase === "FINISHED"} onSelect={candidate.userId === user.id && state.phase === "OPEN_CARD_SELECTION" && isMyTurn ? (cardIndex) => sendAction("SELECT_CARD", cardIndex) : undefined} />)}</div>
+        {state.phase === "OPEN_CARD_SELECTION" && <p className="seotda-selection-help">공개할 카드 한 장을 선택하세요.</p>}
+        {state.phase !== "FINISHED" && state.phase !== "OPEN_CARD_SELECTION" && <div className="seotda-betting"><p>{isMyTurn ? "당신의 배팅 차례입니다." : "상대방의 배팅 차례입니다."} 현재 콜 금액: {state.currentBet.toLocaleString()}P</p><div className="action-bar"><button className="primary-button" disabled={!isMyTurn} onClick={() => sendAction("HALF")}>하프</button><button className="secondary-button" disabled={!isMyTurn || state.bettingRound === 1} onClick={() => sendAction("CALL")}>콜</button><button className="secondary-button" disabled={!isMyTurn} onClick={() => sendAction("DIE")}>다이</button></div></div>}
+        {state.phase === "FINISHED" && <button className="secondary-button" onClick={onBackToRoom}>게임룸으로 돌아가기</button>}
+        {error && <p className="error-message">{error}</p>}
+      </section>
+      <SeotdaRulesPanel currentHand={player?.hand} />
+    </main>
+  );
+}
+
+function SeotdaHandView({ title, player, revealAll, onSelect }: { title: string; player: SeotdaPlayerState; revealAll: boolean; onSelect?: (index: number) => void }) {
+  return <div className="seotda-hand"><div className="hand-title"><span>{title}</span><span>{player.folded ? "다이" : `${player.contribution.toLocaleString()}P`}</span></div><div className="seotda-cards">{player.cards.map((card, index) => { const content = revealAll || index === player.openCardIndex ? `${card.month}${card.gwang ? "광" : ""}` : "?"; return <button type="button" className={`seotda-card ${revealAll || index === player.openCardIndex ? "revealed" : "hidden"} ${player.openCardIndex === index ? "selected" : ""}`} key={`${card.month}-${card.suit}-${index}`} disabled={!onSelect} onClick={() => onSelect?.(index)}>{content}</button>; })}</div>{revealAll && player.hand && <strong>{player.hand.name}</strong>}</div>;
+}
+
+function SeotdaRulesPanel({ currentHand }: { currentHand?: SeotdaHand }) {
+  const rankings = ["38광땡", "18광땡", "13광땡", "10땡~1땡", "알리", "독사", "구삥", "장삥", "장사", "세륙", "갑오~망통"];
+  return <aside className="seotda-rules-panel"><h3>섯다 족보</h3><ol>{rankings.map((ranking) => <li className={currentHand?.name === ranking ? "current" : ""} key={ranking}>{ranking}</li>)}</ol>{currentHand ? <div className="current-seotda-hand"><strong>현재 패: {currentHand.name}</strong><span>위력: {currentHand.strength}</span>{currentHand.special ? <p>특수족보: {currentHand.special}<br />{currentHand.specialDescription}</p> : <span>특수족보 아님</span>}</div> : <p>패를 확인 중입니다.</p>}</aside>;
+}
+
+function seotdaResultLabel(state: SeotdaState, playerIndex = 0) {
+  if (state.phase === "OPEN_CARD_SELECTION") return state.activePlayerIndex === playerIndex ? "공개 카드 선택" : "상대 공개 카드 선택 중";
+  if (state.phase !== "FINISHED") return state.bettingRound === 1 ? "1차 배팅" : "최종 배팅";
+  if (state.result === "DRAW") return "무승부";
+  if (state.finishReason === "FOLD") return state.winnerIndex === playerIndex ? "상대 다이로 승리" : "다이한 플레이어 패배";
+  return state.winnerIndex === playerIndex ? "승리" : "패배";
+}
+
 function MultiplayerBlackjack({
   token,
   user,
@@ -1024,7 +1170,7 @@ function MultiplayerBlackjack({
 
   return (
     <main className="game-layout">
-      <Header nickname={user.nickname} onHome={isFinished ? returnToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={isFinished ? returnToRoom : () => undefined} />
+      <Header nickname={user.nickname} points={user} onHome={isFinished ? returnToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={isFinished ? returnToRoom : () => undefined} />
       <section className="table-card">
         <div className="table-header">
           <div><p className="eyebrow">MULTIPLAYER BLACKJACK</p><h2>{state.phase === "FINISHED" ? multiplayerResultLabel(state) : isMyTurn ? "당신의 차례입니다" : "다른 플레이어의 차례입니다"}</h2></div>
@@ -1051,6 +1197,7 @@ function TicTacToeScreen({
   onProfile,
   onLogout,
   nickname,
+  points,
 }: {
   state: TicTacToeState;
   loading: boolean;
@@ -1062,10 +1209,11 @@ function TicTacToeScreen({
   onProfile: () => void;
   onLogout: () => void;
   nickname: string;
+  points: Pick<User, "singleSeotdaPoints" | "multiSeotdaPoints">;
 }) {
   return (
     <main className="game-layout">
-      <Header nickname={nickname} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
+      <Header nickname={nickname} points={points} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
       <section className="table-card ttt-table-card">
         <div className="table-header">
           <div><p className="eyebrow">TIC-TAC-TOE / NEWELL-SIMON AI</p><h2>{ticTacToeResultLabel(state)}</h2></div>
@@ -1104,6 +1252,7 @@ function OmokBoardScreen({
   onProfile,
   onLogout,
   nickname,
+  points,
 }: {
   state: OmokState;
   playerColor?: "BLACK" | "WHITE";
@@ -1116,11 +1265,12 @@ function OmokBoardScreen({
   onProfile: () => void;
   onLogout: () => void;
   nickname: string;
+  points: Pick<User, "singleSeotdaPoints" | "multiSeotdaPoints">;
 }) {
   const isMyTurn = state.phase === "PLAYING" && state.currentPlayer === playerColor;
   return (
     <main className="game-layout">
-      <Header nickname={nickname} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
+      <Header nickname={nickname} points={points} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
       <section className="table-card omok-table-card">
         <div className="table-header">
           <div>
@@ -1189,7 +1339,7 @@ function MultiplayerTicTacToe({
 
   return (
     <main className="game-layout">
-      <Header nickname={user.nickname} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
+      <Header nickname={user.nickname} points={user} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
       <section className="table-card ttt-table-card">
         <div className="table-header"><div><p className="eyebrow">MULTIPLAYER TIC-TAC-TOE</p><h2>{state.phase === "FINISHED" ? ticTacToeResultLabel(state) : isMyTurn ? "YOUR TURN" : "OPPONENT TURN"}</h2></div><div className="omok-color-badge">YOU: {playerMark}</div></div>
         {state.phase === "PLAYING" && <p className={`omok-timer ${secondsLeft <= 3 ? "warning" : ""}`}>남은 시간 {secondsLeft}초</p>}
@@ -1255,7 +1405,7 @@ function MultiplayerOmok({
 
   return (
     <main className="game-layout">
-      <Header nickname={user.nickname} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
+      <Header nickname={user.nickname} points={user} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
       <section className="table-card omok-table-card">
         <div className="table-header">
           <div><p className="eyebrow">MULTIPLAYER OMOK / RENJU</p><h2>{state.phase === "FINISHED" ? omokResultLabel(state) : isMyTurn ? "당신의 차례입니다" : "상대방의 차례입니다"}</h2></div>

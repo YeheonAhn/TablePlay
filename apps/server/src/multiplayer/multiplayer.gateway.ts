@@ -6,11 +6,12 @@ import { AuthService } from '../auth/auth.service';
 import { AuthenticatedUser } from '../auth/auth.types';
 import { RoomsService } from '../rooms/rooms.service';
 import { GameSessionsService } from '../game-sessions/game-sessions.service';
+import { SeotdaBetAction } from '../games/seotda/seotda.types';
 
 type ConnectedClient = { user: AuthenticatedUser; rooms: Set<string> };
 type RoomMessage = { roomId: string; password?: string };
 type ReadyMessage = { roomId: string; isReady: boolean };
-type SessionActionMessage = { sessionId: string; action: 'HIT' | 'STAND'; row?: number; column?: number; cell?: number };
+type SessionActionMessage = { sessionId: string; action: 'HIT' | 'STAND' | 'HALF' | 'CALL' | 'DIE' | 'SELECT_CARD'; cardIndex?: number; row?: number; column?: number; cell?: number };
 
 @Injectable()
 @WebSocketGateway({ path: '/multiplayer' })
@@ -80,12 +81,14 @@ export class MultiplayerGateway {
     const connection = this.requireConnection(client);
     const room = await this.roomsService.setReady(message.roomId, connection.user.id, message.isReady);
     await this.broadcastRoomState(message.roomId);
-    if ((room.gameType === 'BLACKJACK' || room.gameType === 'OMOK' || room.gameType === 'TIC_TAC_TOE') && room.participants.length === 2 && room.participants.every((participant) => participant.isReady)) {
+    if ((room.gameType === 'BLACKJACK' || room.gameType === 'OMOK' || room.gameType === 'TIC_TAC_TOE' || room.gameType === 'SEOTDA') && room.participants.length === 2 && room.participants.every((participant) => participant.isReady)) {
       const session = room.gameType === 'OMOK'
         ? await this.gameSessionsService.startMultiplayerOmok(message.roomId)
         : room.gameType === 'TIC_TAC_TOE'
           ? await this.gameSessionsService.startMultiplayerTicTacToe(message.roomId)
-          : await this.gameSessionsService.startMultiplayerBlackjack(message.roomId);
+          : room.gameType === 'SEOTDA'
+            ? await this.gameSessionsService.startMultiplayerSeotda(message.roomId)
+            : await this.gameSessionsService.startMultiplayerBlackjack(message.roomId);
       this.broadcast(message.roomId, 'session.started', session);
       if (room.gameType === 'OMOK') this.scheduleOmokTimeout(session);
       if (room.gameType === 'TIC_TAC_TOE') this.scheduleTicTacToeTimeout(session);
@@ -109,7 +112,9 @@ export class MultiplayerGateway {
       ? await this.gameSessionsService.applyOmokAction(message.sessionId, connection.user.id, { row: message.row, column: message.column })
       : typeof message.cell === 'number'
         ? await this.gameSessionsService.applyTicTacToeAction(message.sessionId, connection.user.id, message.cell)
-      : await this.gameSessionsService.applyBlackjackAction(message.sessionId, connection.user.id, message.action);
+      : ['HALF', 'CALL', 'DIE', 'SELECT_CARD'].includes(message.action)
+        ? await this.gameSessionsService.applySeotdaAction(message.sessionId, connection.user.id, message.action as SeotdaBetAction, message.cardIndex)
+        : await this.gameSessionsService.applyBlackjackAction(message.sessionId, connection.user.id, message.action as 'HIT' | 'STAND');
     if (session.roomId) this.broadcast(session.roomId, 'session.updated', session);
     else this.send(client, 'session.updated', session);
     if (session.gameType === 'OMOK') this.scheduleOmokTimeout(session);
