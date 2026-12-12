@@ -1,10 +1,15 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { GameOutcome, GameStatus, GameType, PlayMode, Prisma } from '@prisma/client';
+import { Worker } from 'node:worker_threads';
+import { resolve } from 'node:path';
+import { GameOutcome, GameStatus, GameType, OmokColor, PlayMode, Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { BlackjackAction, BlackjackSnapshot } from '../games/blackjack/blackjack.types';
 import { BlackjackEngine } from '../games/blackjack/blackjack.engine';
 import { MultiplayerBlackjackEngine } from '../games/blackjack/multiplayer-blackjack.engine';
 import { MultiplayerBlackjackSnapshot } from '../games/blackjack/multiplayer-blackjack.types';
+import { OmokEngine } from '../games/omok/omok.engine';
+import { assignMultiplayerColors, assignSinglePlayerColors } from '../games/omok/omok-color-assignment';
+import { OMOK_TURN_LIMIT_MS, OmokAction, OmokState } from '../games/omok/omok.types';
 
 type CreateSessionInput = { gameType?: GameType; playMode?: PlayMode; roomId?: string };
 
@@ -22,9 +27,24 @@ export class GameSessionsService {
     if (input.playMode === PlayMode.MULTI && !input.roomId) {
       throw new BadRequestException('A room is required for multiplayer sessions.');
     }
-    if (input.playMode === PlayMode.MULTI) return this.startMultiplayerBlackjack(input.roomId!);
+    if (input.playMode === PlayMode.MULTI) {
+      return input.gameType === GameType.OMOK
+        ? this.startMultiplayerOmok(input.roomId!)
+        : this.startMultiplayerBlackjack(input.roomId!);
+    }
 
     let initialFinished = false;
+    const previousOmokSession = input.gameType === GameType.OMOK && input.playMode === PlayMode.SINGLE
+      ? await this.prisma.gameSession.findFirst({
+          where: {
+            gameType: GameType.OMOK,
+            playMode: PlayMode.SINGLE,
+            players: { some: { userId } },
+          },
+          orderBy: { updatedAt: 'desc' },
+          include: { players: { where: { userId } } },
+        })
+      : null;
     const sessionId = await this.prisma.$transaction(async (transaction) => {
       if (input.roomId) {
         const participation = await transaction.roomParticipant.findUnique({
@@ -34,8 +54,13 @@ export class GameSessionsService {
       }
 
       const blackjack = input.gameType === GameType.BLACKJACK && input.playMode === PlayMode.SINGLE;
-      const engine = blackjack ? new BlackjackEngine() : undefined;
+      const omok = input.gameType === GameType.OMOK && input.playMode === PlayMode.SINGLE;
+      const engine = blackjack ? new BlackjackEngine() : omok ? new OmokEngine() : undefined;
       initialFinished = engine?.getState().phase === 'FINISHED';
+      const previousColor = previousOmokSession?.players[0]?.stoneColor as OmokColor | null | undefined;
+      const singlePlayerColors = omok
+        ? assignSinglePlayerColors(Math.random(), previousColor ?? undefined)
+        : undefined;
 
       const session = await transaction.gameSession.create({
         data: {
@@ -43,18 +68,41 @@ export class GameSessionsService {
           playMode: input.playMode!,
           roomId: input.roomId,
           gameStatus: initialFinished ? GameStatus.FINISHED : engine ? GameStatus.PLAYING : GameStatus.WAITING,
-          state: engine ? (engine.getSnapshot() as unknown as Prisma.InputJsonValue) : {},
+          state: engine
+            ? ((omok ? engine.getState() : (engine as BlackjackEngine).getSnapshot()) as unknown as Prisma.InputJsonValue)
+            : {},
           players: {
             create: [
-              { userId, playerType: 'USER', turnOrder: 1 },
+              {
+                userId,
+                playerType: 'USER',
+                turnOrder: omok ? (singlePlayerColors?.player === 'BLACK' ? 1 : 2) : 1,
+                stoneColor: singlePlayerColors?.player,
+              },
               ...(input.playMode === PlayMode.SINGLE
-                ? [{ playerType: 'COMPUTER' as const, turnOrder: 2 }]
+                ? [{
+                    playerType: 'COMPUTER' as const,
+                    turnOrder: omok ? (singlePlayerColors?.opponent === 'BLACK' ? 1 : 2) : 2,
+                    stoneColor: singlePlayerColors?.opponent,
+                  }]
                 : []),
             ],
           },
         },
         include: { players: true },
       });
+
+      if (omok && singlePlayerColors?.player === 'WHITE') {
+        const computerMove = await this.calculateOmokMove((engine as OmokEngine).getState(), 'BLACK');
+        (engine as OmokEngine).applyAction(computerMove);
+        await transaction.gameSession.update({
+          where: { id: session.id },
+          data: {
+            state: (engine as OmokEngine).getState() as unknown as Prisma.InputJsonValue,
+            currentTurn: 2,
+          },
+        });
+      }
 
       return session.id;
     });
@@ -94,6 +142,56 @@ export class GameSessionsService {
             userId: participant.userId,
             playerType: 'USER' as const,
             turnOrder: index + 1,
+          })),
+        },
+      },
+    });
+    return this.getSession(session.id);
+  }
+
+  async startMultiplayerOmok(roomId: string) {
+    const room = await this.prisma.gameRoom.findUnique({
+      where: { id: roomId },
+      include: { participants: { orderBy: { joinedAt: 'asc' } } },
+    });
+    if (!room) throw new NotFoundException('Room not found.');
+    if (room.gameType !== GameType.OMOK) throw new BadRequestException('This room is not an omok room.');
+    if (room.participants.length !== 2 || room.participants.some((participant) => !participant.isReady)) {
+      throw new ConflictException('Two ready players are required.');
+    }
+
+    const existing = await this.prisma.gameSession.findFirst({
+      where: { roomId, gameStatus: { in: [GameStatus.WAITING, GameStatus.PLAYING] } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (existing) return this.getSession(existing.id);
+
+    const completedMatchCount = await this.prisma.gameSession.count({
+      where: { roomId, gameType: GameType.OMOK, gameStatus: GameStatus.FINISHED },
+    });
+    const colors = assignMultiplayerColors(
+      room.participants.map((participant) => participant.userId),
+      completedMatchCount,
+    );
+    const engine = new OmokEngine();
+    const initialState: OmokState = {
+      ...engine.getState(),
+      turnDeadlineAt: new Date(Date.now() + OMOK_TURN_LIMIT_MS).toISOString(),
+    };
+    const session = await this.prisma.gameSession.create({
+      data: {
+        gameType: GameType.OMOK,
+        playMode: PlayMode.MULTI,
+        roomId,
+        gameStatus: GameStatus.PLAYING,
+        currentTurn: 1,
+        state: initialState as unknown as Prisma.InputJsonValue,
+        players: {
+          create: colors.map((assignment, index) => ({
+            userId: assignment.userId,
+            playerType: 'USER' as const,
+            turnOrder: index + 1,
+            stoneColor: assignment.color,
           })),
         },
       },
@@ -150,6 +248,122 @@ export class GameSessionsService {
 
     if (nextStatus === GameStatus.FINISHED) await this.recordFinishedSession(sessionId);
     return this.toPublicSession(updatedSession);
+  }
+
+  async applyOmokAction(sessionId: string, userId: string, action: OmokAction) {
+    const session = await this.prisma.gameSession.findUnique({
+      where: { id: sessionId },
+      include: { players: true, actions: { orderBy: { actionOrder: 'desc' }, take: 1 } },
+    });
+    if (!session) throw new NotFoundException('Game session not found.');
+    if (session.gameType !== GameType.OMOK) throw new BadRequestException('Session is not omok.');
+
+    const currentState = session.state as unknown as OmokState;
+    if (session.playMode === PlayMode.MULTI && this.isOmokTurnExpired(currentState)) {
+      await this.expireOmokTurn(sessionId);
+      throw new ConflictException('The Omok turn has expired.');
+    }
+
+    const player = session.players.find((candidate) => candidate.userId === userId);
+    if (!player || !player.stoneColor) throw new ConflictException('User is not an Omok player.');
+
+    const engine = OmokEngine.fromState(session.state as unknown as OmokState);
+    if (engine.getState().currentPlayer !== player.stoneColor) {
+      throw new ConflictException('It is not your turn.');
+    }
+    const before = engine.getState();
+    try {
+      engine.applyAction(action);
+    } catch (error) {
+      throw new ConflictException(error instanceof Error ? error.message : 'Invalid Omok move.');
+    }
+
+    const actions = [{ playerId: player.id, before, after: engine.getState() }];
+    if (session.playMode === PlayMode.SINGLE && engine.getState().phase === 'PLAYING') {
+      const computer = session.players.find((candidate) => candidate.playerType === 'COMPUTER');
+      if (computer?.stoneColor === engine.getState().currentPlayer) {
+        const computerBefore = engine.getState();
+        const computerMove = await this.calculateOmokMove(computerBefore, computer.stoneColor);
+        engine.applyAction(computerMove);
+        actions.push({ playerId: computer.id, before: computerBefore, after: engine.getState() });
+      }
+    }
+
+    const nextState = engine.getState();
+    const stateToSave: OmokState = session.playMode === PlayMode.MULTI && nextState.phase === 'PLAYING'
+      ? { ...nextState, turnDeadlineAt: new Date(Date.now() + OMOK_TURN_LIMIT_MS).toISOString() }
+      : nextState;
+    const nextStatus = stateToSave.phase === 'FINISHED' ? GameStatus.FINISHED : GameStatus.PLAYING;
+    const actionOrder = session.actions[0]?.actionOrder ?? 0;
+    const updatedSession = await this.prisma.$transaction(async (transaction) => {
+      for (const [index, gameAction] of actions.entries()) {
+        await transaction.gameAction.create({
+          data: {
+            sessionId,
+            playerId: gameAction.playerId,
+            actionType: 'OMOK_MOVE',
+            payload: { before: gameAction.before, after: gameAction.after },
+            actionOrder: actionOrder + index + 1,
+            isValid: true,
+          },
+        });
+      }
+      return transaction.gameSession.update({
+        where: { id: sessionId },
+        data: {
+          state: stateToSave as unknown as Prisma.InputJsonValue,
+          gameStatus: nextStatus,
+          currentTurn: nextStatus === GameStatus.FINISHED ? null : stateToSave.currentPlayer === 'BLACK' ? 1 : 2,
+          endTime: nextStatus === GameStatus.FINISHED ? new Date() : undefined,
+        },
+        include: { players: true, actions: { orderBy: { actionOrder: 'asc' } } },
+      });
+    });
+    return this.getSession(updatedSession.id);
+  }
+
+  async expireOmokTurn(sessionId: string) {
+    const session = await this.prisma.gameSession.findUnique({ where: { id: sessionId } });
+    if (!session || session.gameType !== GameType.OMOK || session.playMode !== PlayMode.MULTI) return session ? this.getSession(sessionId) : null;
+    const state = session.state as unknown as OmokState;
+    if (state.phase === 'FINISHED' || !this.isOmokTurnExpired(state)) return this.getSession(sessionId);
+
+    const nextPlayer = state.currentPlayer === 'BLACK' ? 'WHITE' : 'BLACK';
+    const nextState: OmokState = {
+      ...state,
+      currentPlayer: nextPlayer,
+      turnDeadlineAt: new Date(Date.now() + OMOK_TURN_LIMIT_MS).toISOString(),
+    };
+    await this.prisma.gameSession.update({
+      where: { id: sessionId },
+      data: {
+        state: nextState as unknown as Prisma.InputJsonValue,
+        gameStatus: GameStatus.PLAYING,
+        currentTurn: nextPlayer === 'BLACK' ? 1 : 2,
+      },
+    });
+    return this.getSession(sessionId);
+  }
+
+  private isOmokTurnExpired(state: OmokState) {
+    return Boolean(state.turnDeadlineAt && Date.parse(state.turnDeadlineAt) <= Date.now());
+  }
+
+  private calculateOmokMove(state: OmokState, color: OmokColor) {
+    return new Promise<OmokAction>((resolveMove, reject) => {
+      const worker = new Worker(resolve(__dirname, '../games/omok/omok-ai.worker.js'));
+      const finish = () => worker.terminate().catch(() => undefined);
+      worker.once('message', (message: { move?: OmokAction; error?: string }) => {
+        finish();
+        if (message.move) resolveMove(message.move);
+        else reject(new ConflictException(message.error ?? 'Failed to calculate an Omok move.'));
+      });
+      worker.once('error', (error) => {
+        finish();
+        reject(new ConflictException(error.message));
+      });
+      worker.postMessage({ state, color });
+    });
   }
 
   private async applyMultiplayerBlackjackAction(

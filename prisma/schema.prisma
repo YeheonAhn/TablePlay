@@ -42,6 +42,11 @@ enum PlayerType {
   COMPUTER
 }
 
+enum OmokColor {
+  BLACK
+  WHITE
+}
+
 enum GameOutcome {
   WIN
   LOSS
@@ -121,6 +126,7 @@ model Player {
   userId     String?      @map("user_id") @db.Uuid
   playerType PlayerType   @map("player_type")
   turnOrder  Int          @map("turn_order")
+  stoneColor OmokColor?   @map("stone_color")
   session    GameSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   user       User?        @relation("PlayerUser", fields: [userId], references: [id])
   actions    GameAction[]

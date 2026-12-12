@@ -10,13 +10,14 @@ import { GameSessionsService } from '../game-sessions/game-sessions.service';
 type ConnectedClient = { user: AuthenticatedUser; rooms: Set<string> };
 type RoomMessage = { roomId: string; password?: string };
 type ReadyMessage = { roomId: string; isReady: boolean };
-type SessionActionMessage = { sessionId: string; action: 'HIT' | 'STAND' };
+type SessionActionMessage = { sessionId: string; action: 'HIT' | 'STAND'; row?: number; column?: number };
 
 @Injectable()
 @WebSocketGateway({ path: '/multiplayer' })
 export class MultiplayerGateway {
   private readonly clients = new Map<WebSocket, ConnectedClient>();
   private readonly roomClients = new Map<string, Set<WebSocket>>();
+  private readonly omokTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
     private readonly authService: AuthService,
@@ -78,9 +79,12 @@ export class MultiplayerGateway {
     const connection = this.requireConnection(client);
     const room = await this.roomsService.setReady(message.roomId, connection.user.id, message.isReady);
     await this.broadcastRoomState(message.roomId);
-    if (room.gameType === 'BLACKJACK' && room.participants.length >= 2 && room.participants.every((participant) => participant.isReady)) {
-      const session = await this.gameSessionsService.startMultiplayerBlackjack(message.roomId);
+    if ((room.gameType === 'BLACKJACK' || room.gameType === 'OMOK') && room.participants.length === 2 && room.participants.every((participant) => participant.isReady)) {
+      const session = room.gameType === 'OMOK'
+        ? await this.gameSessionsService.startMultiplayerOmok(message.roomId)
+        : await this.gameSessionsService.startMultiplayerBlackjack(message.roomId);
       this.broadcast(message.roomId, 'session.started', session);
+      if (room.gameType === 'OMOK') this.scheduleOmokTimeout(session);
     }
     return { event: 'room.updated', data: room };
   }
@@ -97,9 +101,33 @@ export class MultiplayerGateway {
   @SubscribeMessage('session.action')
   async applySessionAction(@ConnectedSocket() client: WebSocket, @MessageBody() message: SessionActionMessage) {
     const connection = this.requireConnection(client);
-    const session = await this.gameSessionsService.applyBlackjackAction(message.sessionId, connection.user.id, message.action);
+    const session = typeof message.row === 'number' && typeof message.column === 'number'
+      ? await this.gameSessionsService.applyOmokAction(message.sessionId, connection.user.id, { row: message.row, column: message.column })
+      : await this.gameSessionsService.applyBlackjackAction(message.sessionId, connection.user.id, message.action);
     if (session.roomId) this.broadcast(session.roomId, 'session.updated', session);
     else this.send(client, 'session.updated', session);
+    if (session.gameType === 'OMOK') this.scheduleOmokTimeout(session);
+  }
+
+  private scheduleOmokTimeout(session: { id: string; roomId: string | null; gameType: string; state: unknown }) {
+    const state = session.state as { phase: string; turnDeadlineAt?: string };
+    const existingTimer = this.omokTimers.get(session.id);
+    if (existingTimer) clearTimeout(existingTimer);
+    if (session.gameType !== 'OMOK' || state.phase === 'FINISHED' || !state.turnDeadlineAt) {
+      this.omokTimers.delete(session.id);
+      return;
+    }
+
+    const delay = Math.max(0, Date.parse(state.turnDeadlineAt) - Date.now());
+    const timer = setTimeout(async () => {
+      this.omokTimers.delete(session.id);
+      const expiredSession = await this.gameSessionsService.expireOmokTurn(session.id);
+      if (expiredSession?.roomId) {
+        this.broadcast(expiredSession.roomId, 'session.updated', expiredSession);
+        this.scheduleOmokTimeout(expiredSession as { id: string; roomId: string | null; gameType: string; state: unknown });
+      }
+    }, delay);
+    this.omokTimers.set(session.id, timer);
   }
 
   private async broadcastRoomState(roomId: string) {

@@ -3,6 +3,7 @@ import { AuthGuard } from '../auth/auth.guard';
 import { AuthenticatedRequest } from '../auth/auth.types';
 import { GameSessionsService } from './game-sessions.service';
 import { BlackjackAction } from '../games/blackjack/blackjack.types';
+import { OmokAction } from '../games/omok/omok.types';
 
 @Controller('game-sessions')
 @UseGuards(AuthGuard)
@@ -22,8 +23,15 @@ export class GameSessionsController {
   applyAction(
     @Param('sessionId') sessionId: string,
     @Req() request: AuthenticatedRequest,
-    @Body() body: { action?: BlackjackAction },
+    @Body() body: { action?: BlackjackAction; row?: number; column?: number },
   ) {
+    if (typeof body.row === 'number' && typeof body.column === 'number') {
+      return this.gameSessionsService.applyOmokAction(
+        sessionId,
+        request.user!.id,
+        { row: body.row, column: body.column } satisfies OmokAction,
+      );
+    }
     return this.gameSessionsService.applyBlackjackAction(sessionId, request.user!.id, body.action as BlackjackAction);
   }
 

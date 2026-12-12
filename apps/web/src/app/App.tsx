@@ -24,7 +24,18 @@ type BlackjackState = {
   phase: "PLAYER_TURN" | "DEALER_TURN" | "FINISHED";
   result?: "PLAYER_WIN" | "DEALER_WIN" | "DRAW";
 };
-type Session = { id: string; state: BlackjackState };
+type OmokStone = "EMPTY" | "BLACK" | "WHITE";
+type OmokState = {
+  board: OmokStone[][];
+  currentPlayer: "BLACK" | "WHITE";
+  phase: "PLAYING" | "FINISHED";
+  result?: "BLACK_WIN" | "WHITE_WIN" | "DRAW";
+  lastMove?: { row: number; column: number };
+  forbiddenMove?: "OVERLINE" | "DOUBLE_THREE" | "DOUBLE_FOUR";
+  turnDeadlineAt?: string;
+};
+type SessionPlayer = { userId: string | null; playerType: "USER" | "COMPUTER"; stoneColor?: "BLACK" | "WHITE" };
+type Session = { id: string; gameType: string; state: BlackjackState | OmokState; players: SessionPlayer[] };
 type MultiplayerPlayerState = { userId: string; hand: Card[]; stood: boolean; result?: "PLAYER_WIN" | "DEALER_WIN" | "DRAW" };
 type MultiplayerBlackjackState = {
   players: MultiplayerPlayerState[];
@@ -32,8 +43,10 @@ type MultiplayerBlackjackState = {
   phase: "PLAYER_TURN" | "DEALER_TURN" | "FINISHED";
   activePlayerIndex: number;
 };
-type MultiplayerSession = { id: string; roomId: string; state: MultiplayerBlackjackState };
-type View = "home" | "blackjack" | "multiplayer" | "lobby" | "mypage" | "records";
+type MultiplayerBlackjackSession = { id: string; roomId: string; gameType: "BLACKJACK"; state: MultiplayerBlackjackState; players: SessionPlayer[] };
+type MultiplayerOmokSession = { id: string; roomId: string; gameType: "OMOK"; state: OmokState; players: SessionPlayer[] };
+type MultiplayerSession = MultiplayerBlackjackSession | MultiplayerOmokSession;
+type View = "home" | "blackjack" | "omok" | "multiplayer" | "lobby" | "mypage" | "records";
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://localhost:3000/api";
 const WS_BASE_URL = import.meta.env.VITE_WS_BASE_URL ?? "ws://localhost:3000";
@@ -193,6 +206,29 @@ export function App() {
     }
   }
 
+  async function startOmok() {
+    if (!token) return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(
+        await request<Session>(
+          "/game-sessions",
+          {
+            method: "POST",
+            body: JSON.stringify({ gameType: "OMOK", playMode: "SINGLE" }),
+          },
+          token,
+        ),
+      );
+      setView("omok");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "오목을 시작하지 못했습니다.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function sendAction(action: "HIT" | "STAND") {
     if (!token || !session) return;
     setLoading(true);
@@ -211,6 +247,25 @@ export function App() {
           ? requestError.message
           : "게임 행동을 처리할 수 없습니다.",
       );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function sendOmokMove(row: number, column: number) {
+    if (!token || !session || session.gameType !== "OMOK") return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(
+        await request<Session>(
+          `/game-sessions/${session.id}/actions`,
+          { method: "POST", body: JSON.stringify({ row, column }) },
+          token,
+        ),
+      );
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "오목 착수를 처리하지 못했습니다.");
     } finally {
       setLoading(false);
     }
@@ -307,9 +362,17 @@ export function App() {
   if (view === "lobby")
     return <Lobby token={token} user={user} initialRoomId={lobbyRoomId} onHome={() => { setLobbyRoomId(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onSessionStarted={(nextSession) => { setLobbyRoomId(null); setMultiplayerSession(nextSession); setView("multiplayer"); }} />;
   if (view === "multiplayer" && multiplayerSession)
-    return <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
-  if (view === "blackjack" && session) {
-    const finished = session.state.phase === "FINISHED";
+    return multiplayerSession.gameType === "OMOK"
+      ? <MultiplayerOmok token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />
+      : <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
+  if (view === "omok" && session && session.gameType === "OMOK") {
+    const omokState = session.state as OmokState;
+    const player = session.players.find((candidate) => candidate.userId === user.id);
+    return <OmokBoardScreen state={omokState} playerColor={player?.stoneColor} loading={loading} error={error} onMove={sendOmokMove} onNewGame={startOmok} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} />;
+  }
+  if (view === "blackjack" && session && session.gameType === "BLACKJACK") {
+    const blackjackState = session.state as BlackjackState;
+    const finished = blackjackState.phase === "FINISHED";
     return (
       <main className="game-layout">
         <Header
@@ -328,7 +391,7 @@ export function App() {
               <p className="eyebrow">BLACKJACK TABLE</p>
               <h2>
                 {finished
-                  ? resultLabel(session.state.result)
+                  ? resultLabel(blackjackState.result)
                   : "당신의 차례입니다"}
               </h2>
             </div>
@@ -341,8 +404,8 @@ export function App() {
             </button>
           </div>
           <div className="hands">
-            <Hand title="DEALER" cards={session.state.dealerHand} />
-            <Hand title="YOU" cards={session.state.playerHand} />
+            <Hand title="DEALER" cards={blackjackState.dealerHand} />
+            <Hand title="YOU" cards={blackjackState.playerHand} />
           </div>
           <div className="action-bar">
             <button
@@ -371,6 +434,7 @@ export function App() {
       loading={loading}
       error={error}
       onStart={startBlackjack}
+      onOmok={startOmok}
       onLobby={() => setView("lobby")}
       onRecords={() => setView("records")}
       onProfile={() => setView("mypage")}
@@ -384,6 +448,7 @@ function Home({
   loading,
   error,
   onStart,
+  onOmok,
   onLobby,
   onRecords,
   onProfile,
@@ -393,6 +458,7 @@ function Home({
   loading: boolean;
   error: string;
   onStart: () => void;
+  onOmok: () => void;
   onLobby: () => void;
   onRecords: () => void;
   onProfile: () => void;
@@ -430,7 +496,7 @@ function Home({
             title="오목"
             subtitle="5개를 이어요"
             color="pink"
-            disabled
+            onClick={onOmok}
           />
           <GameCard
             title="틱택토"
@@ -842,7 +908,7 @@ function MultiplayerBlackjack({
 }: {
   token: string;
   user: User;
-  session: MultiplayerSession;
+  session: MultiplayerBlackjackSession;
   onBackToRoom: () => void;
 }) {
   const [state, setState] = useState(session.state);
@@ -860,7 +926,7 @@ function MultiplayerBlackjack({
       if (message.event === "connected") {
         connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
       }
-      if (message.event === "session.updated") setState((message.data as MultiplayerSession).state);
+      if (message.event === "session.updated") setState((message.data as MultiplayerBlackjackSession).state);
     };
     connection.onerror = () => {
       if (!disposed) setError("멀티플레이 서버에 연결하지 못했습니다.");
@@ -902,6 +968,144 @@ function MultiplayerBlackjack({
       <Rules />
     </main>
   );
+}
+
+function OmokBoardScreen({
+  state,
+  playerColor,
+  loading,
+  error,
+  onMove,
+  onNewGame,
+  onHome,
+  onRecords,
+  onProfile,
+  onLogout,
+  nickname,
+}: {
+  state: OmokState;
+  playerColor?: "BLACK" | "WHITE";
+  loading: boolean;
+  error: string;
+  onMove: (row: number, column: number) => void;
+  onNewGame: () => void;
+  onHome: () => void;
+  onRecords: () => void;
+  onProfile: () => void;
+  onLogout: () => void;
+  nickname: string;
+}) {
+  const isMyTurn = state.phase === "PLAYING" && state.currentPlayer === playerColor;
+  return (
+    <main className="game-layout">
+      <Header nickname={nickname} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
+      <section className="table-card omok-table-card">
+        <div className="table-header">
+          <div>
+            <p className="eyebrow">OMOK / RENJU</p>
+            <h2>{state.phase === "FINISHED" ? omokResultLabel(state) : isMyTurn ? "당신의 차례입니다" : `${state.currentPlayer === "BLACK" ? "흑" : "백"} 차례입니다`}</h2>
+          </div>
+          <div className="omok-color-badge">당신: {playerColor === "BLACK" ? "흑" : "백"}</div>
+        </div>
+        <OmokBoard state={state} disabled={!isMyTurn || loading} onMove={onMove} />
+        {state.forbiddenMove && <p className="error-message">금수: {state.forbiddenMove}</p>}
+        {error && <p className="error-message">{error}</p>}
+        {state.phase === "FINISHED" && <button className="primary-button" onClick={onNewGame}>새 게임</button>}
+      </section>
+      <OmokRules />
+    </main>
+  );
+}
+
+function MultiplayerOmok({
+  token,
+  user,
+  session,
+  onBackToRoom,
+}: {
+  token: string;
+  user: User;
+  session: MultiplayerOmokSession;
+  onBackToRoom: () => void;
+}) {
+  const [state, setState] = useState(session.state);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
+  const [error, setError] = useState("");
+  const [secondsLeft, setSecondsLeft] = useState(60);
+  const player = session.players.find((candidate) => candidate.userId === user.id);
+  const isMyTurn = state.phase === "PLAYING" && state.currentPlayer === player?.stoneColor;
+
+  useEffect(() => {
+    const updateCountdown = () => {
+      setSecondsLeft(state.turnDeadlineAt ? Math.max(0, Math.ceil((Date.parse(state.turnDeadlineAt) - Date.now()) / 1000)) : 60);
+    };
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 250);
+    return () => window.clearInterval(timer);
+  }, [state.turnDeadlineAt]);
+
+  useEffect(() => {
+    let disposed = false;
+    const connection = new WebSocket(`${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`);
+    connection.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { event: string; data: MultiplayerOmokSession };
+      if (message.event === "connected") connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
+      if (message.event === "session.updated") setState(message.data.state);
+    };
+    connection.onerror = () => { if (!disposed) setError("멀티플레이 서버에 연결하지 못했습니다."); };
+    setSocket(connection);
+    return () => { disposed = true; connection.close(); };
+  }, [session.roomId, token]);
+
+  function sendMove(row: number, column: number) {
+    if (!socket || !isMyTurn) return;
+    socket.send(JSON.stringify({ event: "session.action", data: { sessionId: session.id, row, column } }));
+  }
+
+  return (
+    <main className="game-layout">
+      <Header nickname={user.nickname} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
+      <section className="table-card omok-table-card">
+        <div className="table-header">
+          <div><p className="eyebrow">MULTIPLAYER OMOK / RENJU</p><h2>{state.phase === "FINISHED" ? omokResultLabel(state) : isMyTurn ? "당신의 차례입니다" : "상대방의 차례입니다"}</h2></div>
+          <div className="omok-color-badge">당신: {player?.stoneColor === "BLACK" ? "흑" : "백"}</div>
+        </div>
+        {state.phase === "PLAYING" && <p className={`omok-timer ${secondsLeft <= 10 ? "warning" : ""}`}>남은 시간 {secondsLeft}초</p>}
+        <OmokBoard state={state} disabled={!isMyTurn} onMove={sendMove} />
+        {error && <p className="error-message">{error}</p>}
+        {state.phase === "FINISHED" && <button className="secondary-button" onClick={onBackToRoom}>게임룸으로 돌아가기</button>}
+      </section>
+      <OmokRules />
+    </main>
+  );
+}
+
+function OmokBoard({ state, disabled, onMove }: { state: OmokState; disabled: boolean; onMove: (row: number, column: number) => void }) {
+  return (
+    <div className="omok-board" role="grid" aria-label="오목판">
+      {state.board.map((row, rowIndex) => row.map((stone, columnIndex) => (
+        <button
+          className={`omok-cell ${stone.toLowerCase()} ${state.lastMove?.row === rowIndex && state.lastMove.column === columnIndex ? "last-move" : ""}`}
+          key={`${rowIndex}-${columnIndex}`}
+          disabled={disabled || stone !== "EMPTY"}
+          onClick={() => onMove(rowIndex, columnIndex)}
+          aria-label={`${rowIndex + 1}행 ${columnIndex + 1}열`}
+        >
+          {stone !== "EMPTY" && <span />}
+        </button>
+      )))}
+    </div>
+  );
+}
+
+function OmokRules() {
+  return <section className="rules-panel"><div className="section-title"><h2>게임 방법</h2></div><p className="rules-kicker">오목</p><div className="rules-grid"><div><strong>목표</strong><p>흑과 백이 번갈아 돌을 놓아 같은 색 다섯 개를 먼저 연결합니다.</p></div><div><strong>렌주룰</strong><p>흑은 6목 이상, 33, 44가 금수입니다. 금수는 백 승리로 처리됩니다.</p></div><div><strong>선공</strong><p>싱글플레이는 색상이 랜덤이며, 멀티플레이는 방장이 첫 경기에서 흑입니다.</p></div><div><strong>오프닝</strong><p>지정된 오프닝 제한은 적용하지 않습니다.</p></div></div></section>;
+}
+
+function omokResultLabel(state: OmokState) {
+  if (state.result === "DRAW") return "무승부입니다";
+  if (state.result === "BLACK_WIN") return "흑이 이겼습니다";
+  return "백이 이겼습니다";
 }
 
 function GameCard({

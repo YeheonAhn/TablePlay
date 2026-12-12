@@ -29,6 +29,21 @@
  .record-row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; padding: 15px 0; border-bottom: 1px solid #eadfd6; font-size: .78rem; }
  .record-row span { color: #bc6865; } .record-row small { color: #9d9189; text-align: right; }.empty-state { color: #9d9189; font-size: .8rem; }
  .rules-kicker { margin-bottom: 2px; color: #8a6e64; font-family: Gaegu, cursive; font-size: 1.15rem; font-weight: 700; }
+.omok-table-card { max-width: 760px; margin: 0 auto; text-align: center; }
+.omok-color-badge { padding: 8px 12px; color: #6d5b57; background: #f7e2a5; border: 1px solid #d5b96a; border-radius: 7px; font-size: .75rem; }
+.omok-timer { margin: 16px 0 -10px; color: #6a817d; font-size: .85rem; font-weight: 700; }
+.omok-timer.warning { color: #bd6d69; }
+.omok-board { display: grid; grid-template-columns: repeat(15, minmax(0, 1fr)); grid-template-rows: repeat(15, minmax(0, 1fr)); width: min( min(72vw, 620px), 100%); aspect-ratio: 1; margin: 28px auto; padding: 10px; background: #d8a76d; border: 1px solid #9c6e3e; box-shadow: 3px 4px 0 #b88754; overflow: hidden; }
+.omok-cell { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; width: 100%; height: 100%; padding: 0; background: transparent; border: 0; }
+.omok-cell:before { position: absolute; width: 100%; height: 1px; content: ''; background: #8e633a; }
+.omok-cell:after { position: absolute; width: 1px; height: 100%; content: ''; background: #8e633a; }
+.omok-cell span { z-index: 1; width: 78%; aspect-ratio: 1; border-radius: 50%; box-shadow: 1px 2px 2px #805b38aa; }
+.omok-cell.black span { background: #302d2c; }
+.omok-cell.white span { background: #fffdf6; border: 1px solid #b8aaa0; }
+.omok-cell.last-move span { outline: 3px solid #e87870; outline-offset: 2px; }
+.omok-cell:disabled { opacity: 1; cursor: default; }
+.omok-cell:not(:disabled):hover:before, .omok-cell:not(:disabled):hover:after { background: #6b9e99; }
+.omok-table-card > .primary-button, .omok-table-card > .secondary-button { margin-top: 10px; }
  .lobby-card { max-width: 680px; }
  .lobby-room-name { margin: 18px 0; color: #8a6e64; font-family: Gaegu, cursive; font-size: 1.5rem; }
  .create-room-form { display: flex; align-items: flex-end; gap: 14px; padding-bottom: 24px; border-bottom: 1px solid #decfc5; }.create-room-form label { flex: 1; margin-top: 0; }.create-room-form .primary-button { white-space: nowrap; }
