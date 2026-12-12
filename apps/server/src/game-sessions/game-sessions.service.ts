@@ -10,6 +10,11 @@ import { MultiplayerBlackjackSnapshot } from '../games/blackjack/multiplayer-bla
 import { OmokEngine } from '../games/omok/omok.engine';
 import { assignMultiplayerColors, assignSinglePlayerColors } from '../games/omok/omok-color-assignment';
 import { OMOK_TURN_LIMIT_MS, OmokAction, OmokState } from '../games/omok/omok.types';
+import { TicTacToeAi } from '../games/tic-tac-toe/tic-tac-toe.ai';
+import { TicTacToeEngine } from '../games/tic-tac-toe/tic-tac-toe.engine';
+import { TicTacToeState } from '../games/tic-tac-toe/tic-tac-toe.types';
+
+const TIC_TAC_TOE_TURN_LIMIT_MS = 10_000;
 
 type CreateSessionInput = { gameType?: GameType; playMode?: PlayMode; roomId?: string };
 
@@ -28,9 +33,9 @@ export class GameSessionsService {
       throw new BadRequestException('A room is required for multiplayer sessions.');
     }
     if (input.playMode === PlayMode.MULTI) {
-      return input.gameType === GameType.OMOK
-        ? this.startMultiplayerOmok(input.roomId!)
-        : this.startMultiplayerBlackjack(input.roomId!);
+      if (input.gameType === GameType.OMOK) return this.startMultiplayerOmok(input.roomId!);
+      if (input.gameType === GameType.TIC_TAC_TOE) return this.startMultiplayerTicTacToe(input.roomId!);
+      return this.startMultiplayerBlackjack(input.roomId!);
     }
 
     let initialFinished = false;
@@ -55,7 +60,8 @@ export class GameSessionsService {
 
       const blackjack = input.gameType === GameType.BLACKJACK && input.playMode === PlayMode.SINGLE;
       const omok = input.gameType === GameType.OMOK && input.playMode === PlayMode.SINGLE;
-      const engine = blackjack ? new BlackjackEngine() : omok ? new OmokEngine() : undefined;
+      const ticTacToe = input.gameType === GameType.TIC_TAC_TOE && input.playMode === PlayMode.SINGLE;
+      const engine = blackjack ? new BlackjackEngine() : omok ? new OmokEngine() : ticTacToe ? new TicTacToeEngine() : undefined;
       initialFinished = engine?.getState().phase === 'FINISHED';
       const previousColor = previousOmokSession?.players[0]?.stoneColor as OmokColor | null | undefined;
       const singlePlayerColors = omok
@@ -69,7 +75,7 @@ export class GameSessionsService {
           roomId: input.roomId,
           gameStatus: initialFinished ? GameStatus.FINISHED : engine ? GameStatus.PLAYING : GameStatus.WAITING,
           state: engine
-            ? ((omok ? engine.getState() : (engine as BlackjackEngine).getSnapshot()) as unknown as Prisma.InputJsonValue)
+            ? ((blackjack ? (engine as BlackjackEngine).getSnapshot() : engine.getState()) as unknown as Prisma.InputJsonValue)
             : {},
           players: {
             create: [
@@ -199,6 +205,47 @@ export class GameSessionsService {
     return this.getSession(session.id);
   }
 
+  async startMultiplayerTicTacToe(roomId: string) {
+    const room = await this.prisma.gameRoom.findUnique({
+      where: { id: roomId },
+      include: { participants: { orderBy: { joinedAt: 'asc' } } },
+    });
+    if (!room) throw new NotFoundException('Room not found.');
+    if (room.gameType !== GameType.TIC_TAC_TOE) throw new BadRequestException('This room is not a tic-tac-toe room.');
+    if (room.participants.length !== 2 || room.participants.some((participant) => !participant.isReady)) {
+      throw new ConflictException('Two ready players are required.');
+    }
+    const existing = await this.prisma.gameSession.findFirst({
+      where: { roomId, gameStatus: { in: [GameStatus.WAITING, GameStatus.PLAYING] } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (existing) return this.getSession(existing.id);
+
+    const engine = new TicTacToeEngine();
+    const state: TicTacToeState = {
+      ...engine.getState(),
+      turnDeadlineAt: new Date(Date.now() + TIC_TAC_TOE_TURN_LIMIT_MS).toISOString(),
+    };
+    const session = await this.prisma.gameSession.create({
+      data: {
+        gameType: GameType.TIC_TAC_TOE,
+        playMode: PlayMode.MULTI,
+        roomId,
+        gameStatus: GameStatus.PLAYING,
+        currentTurn: 1,
+        state: state as unknown as Prisma.InputJsonValue,
+        players: {
+          create: room.participants.map((participant, index) => ({
+            userId: participant.userId,
+            playerType: 'USER' as const,
+            turnOrder: index + 1,
+          })),
+        },
+      },
+    });
+    return this.getSession(session.id);
+  }
+
   async applyBlackjackAction(sessionId: string, userId: string, action: BlackjackAction) {
     if (!['HIT', 'STAND'].includes(action)) {
       throw new BadRequestException('Unsupported blackjack action.');
@@ -247,6 +294,7 @@ export class GameSessionsService {
     });
 
     if (nextStatus === GameStatus.FINISHED) await this.recordFinishedSession(sessionId);
+    if (nextStatus === GameStatus.FINISHED && session.roomId) await this.resetRoomReadyState(session.roomId);
     return this.toPublicSession(updatedSession);
   }
 
@@ -319,6 +367,79 @@ export class GameSessionsService {
         include: { players: true, actions: { orderBy: { actionOrder: 'asc' } } },
       });
     });
+    if (nextStatus === GameStatus.FINISHED && session.roomId) await this.resetRoomReadyState(session.roomId);
+    return this.getSession(updatedSession.id);
+  }
+
+  async applyTicTacToeAction(sessionId: string, userId: string, cell: number) {
+    const session = await this.prisma.gameSession.findUnique({
+      where: { id: sessionId },
+      include: { players: true, actions: { orderBy: { actionOrder: 'desc' }, take: 1 } },
+    });
+    if (!session) throw new NotFoundException('Game session not found.');
+    if (session.gameType !== GameType.TIC_TAC_TOE) {
+      throw new BadRequestException('Session is not tic-tac-toe.');
+    }
+
+    const player = session.players.find((candidate) => candidate.userId === userId && candidate.playerType === 'USER');
+    if (!player) throw new ConflictException('User is not a tic-tac-toe player.');
+    const engine = TicTacToeEngine.fromState(session.state as unknown as TicTacToeState);
+    const currentState = engine.getState();
+    if (session.playMode === PlayMode.MULTI && currentState.turnDeadlineAt && Date.parse(currentState.turnDeadlineAt) <= Date.now()) {
+      await this.expireTicTacToeTurn(sessionId);
+      throw new ConflictException('The turn has expired.');
+    }
+    const playerMark = session.playMode === PlayMode.SINGLE ? 'X' : player.turnOrder === 1 ? 'X' : 'O';
+    if (currentState.currentPlayer !== playerMark) throw new ConflictException('It is not your turn.');
+
+    const actions: { playerId: string; before: TicTacToeState; after: TicTacToeState }[] = [];
+    const before = engine.getState();
+    try {
+      engine.applyMove(cell);
+    } catch (error) {
+      throw new ConflictException(error instanceof Error ? error.message : 'Invalid tic-tac-toe move.');
+    }
+    actions.push({ playerId: player.id, before, after: engine.getState() });
+
+    const computer = session.players.find((candidate) => candidate.playerType === 'COMPUTER');
+    if (session.playMode === PlayMode.SINGLE && computer && engine.getState().phase === 'PLAYING') {
+      const computerBefore = engine.getState();
+      const computerMove = TicTacToeAi.chooseMove(computerBefore, 'O');
+      engine.applyMove(computerMove);
+      actions.push({ playerId: computer.id, before: computerBefore, after: engine.getState() });
+    }
+
+    const nextState = engine.getState();
+    const stateToSave: TicTacToeState = session.playMode === PlayMode.MULTI && nextState.phase === 'PLAYING'
+      ? { ...nextState, turnDeadlineAt: new Date(Date.now() + TIC_TAC_TOE_TURN_LIMIT_MS).toISOString() }
+      : nextState;
+    const nextStatus = stateToSave.phase === 'FINISHED' ? GameStatus.FINISHED : GameStatus.PLAYING;
+    const actionOrder = session.actions[0]?.actionOrder ?? 0;
+    const updatedSession = await this.prisma.$transaction(async (transaction) => {
+      for (const [index, gameAction] of actions.entries()) {
+        await transaction.gameAction.create({
+          data: {
+            sessionId,
+            playerId: gameAction.playerId,
+            actionType: 'TIC_TAC_TOE_MOVE',
+            payload: { before: gameAction.before, after: gameAction.after },
+            actionOrder: actionOrder + index + 1,
+            isValid: true,
+          },
+        });
+      }
+      return transaction.gameSession.update({
+        where: { id: sessionId },
+        data: {
+          state: stateToSave as unknown as Prisma.InputJsonValue,
+          gameStatus: nextStatus,
+          currentTurn: nextStatus === GameStatus.FINISHED ? null : stateToSave.currentPlayer === 'X' ? 1 : 2,
+          endTime: nextStatus === GameStatus.FINISHED ? new Date() : undefined,
+        },
+        include: { players: true, actions: { orderBy: { actionOrder: 'asc' } } },
+      });
+    });
+    if (nextStatus === GameStatus.FINISHED && session.roomId) await this.resetRoomReadyState(session.roomId);
     return this.getSession(updatedSession.id);
   }
 
@@ -347,6 +468,54 @@ export class GameSessionsService {
 
   private isOmokTurnExpired(state: OmokState) {
     return Boolean(state.turnDeadlineAt && Date.parse(state.turnDeadlineAt) <= Date.now());
+  }
+
+  async expireTicTacToeTurn(sessionId: string) {
+    const session = await this.prisma.gameSession.findUnique({
+      where: { id: sessionId },
+      include: { players: true, actions: { orderBy: { actionOrder: 'desc' }, take: 1 } },
+    });
+    if (!session || session.gameType !== GameType.TIC_TAC_TOE || session.playMode !== PlayMode.MULTI) return session ? this.getSession(sessionId) : null;
+    const state = session.state as unknown as TicTacToeState;
+    if (state.phase === 'FINISHED' || !state.turnDeadlineAt || Date.parse(state.turnDeadlineAt) > Date.now()) return this.getSession(sessionId);
+
+    const engine = TicTacToeEngine.fromState(state);
+    const timedOutPlayer = state.currentPlayer === 'X' ? 1 : 2;
+    const player = session.players.find((candidate) => candidate.turnOrder === timedOutPlayer);
+    const emptyCells = state.board.map((mark, cell) => mark === 'EMPTY' ? cell : -1).filter((cell) => cell >= 0);
+    if (!player || emptyCells.length === 0) return this.getSession(sessionId);
+    const before = engine.getState();
+    const randomCell = emptyCells[Math.floor(Math.random() * emptyCells.length)];
+    engine.applyMove(randomCell);
+    const next = engine.getState();
+    const nextState: TicTacToeState = next.phase === 'PLAYING'
+      ? { ...next, turnDeadlineAt: new Date(Date.now() + TIC_TAC_TOE_TURN_LIMIT_MS).toISOString() }
+      : next;
+    const nextStatus = nextState.phase === 'FINISHED' ? GameStatus.FINISHED : GameStatus.PLAYING;
+    const actionOrder = session.actions[0]?.actionOrder ?? 0;
+    await this.prisma.$transaction(async (transaction) => {
+      await transaction.gameAction.create({
+        data: {
+          sessionId,
+          playerId: player.id,
+          actionType: 'TIC_TAC_TOE_TIMEOUT_MOVE',
+          payload: { before, after: nextState, automatic: true },
+          actionOrder: actionOrder + 1,
+          isValid: true,
+        },
+      });
+      await transaction.gameSession.update({
+        where: { id: sessionId },
+        data: {
+          state: nextState as unknown as Prisma.InputJsonValue,
+          gameStatus: nextStatus,
+          currentTurn: nextStatus === GameStatus.FINISHED ? null : nextState.currentPlayer === 'X' ? 1 : 2,
+          endTime: nextStatus === GameStatus.FINISHED ? new Date() : undefined,
+        },
+      });
+    });
+    if (nextStatus === GameStatus.FINISHED && session.roomId) await this.resetRoomReadyState(session.roomId);
+    return this.getSession(sessionId);
   }
 
   private calculateOmokMove(state: OmokState, color: OmokColor) {
@@ -401,7 +570,15 @@ export class GameSessionsService {
       });
     });
     if (nextStatus === GameStatus.FINISHED) await this.recordFinishedSession(session.id);
+    if (nextStatus === GameStatus.FINISHED && session.roomId) await this.resetRoomReadyState(session.roomId);
     return this.toPublicSession(updatedSession);
+  }
+
+  private async resetRoomReadyState(roomId: string) {
+    await this.prisma.roomParticipant.updateMany({
+      where: { roomId },
+      data: { isReady: false },
+    });
   }
 
   private async recordFinishedSession(sessionId: string) {

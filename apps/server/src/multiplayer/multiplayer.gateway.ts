@@ -10,7 +10,7 @@ import { GameSessionsService } from '../game-sessions/game-sessions.service';
 type ConnectedClient = { user: AuthenticatedUser; rooms: Set<string> };
 type RoomMessage = { roomId: string; password?: string };
 type ReadyMessage = { roomId: string; isReady: boolean };
-type SessionActionMessage = { sessionId: string; action: 'HIT' | 'STAND'; row?: number; column?: number };
+type SessionActionMessage = { sessionId: string; action: 'HIT' | 'STAND'; row?: number; column?: number; cell?: number };
 
 @Injectable()
 @WebSocketGateway({ path: '/multiplayer' })
@@ -18,6 +18,7 @@ export class MultiplayerGateway {
   private readonly clients = new Map<WebSocket, ConnectedClient>();
   private readonly roomClients = new Map<string, Set<WebSocket>>();
   private readonly omokTimers = new Map<string, NodeJS.Timeout>();
+  private readonly ticTacToeTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(
     private readonly authService: AuthService,
@@ -79,12 +80,15 @@ export class MultiplayerGateway {
     const connection = this.requireConnection(client);
     const room = await this.roomsService.setReady(message.roomId, connection.user.id, message.isReady);
     await this.broadcastRoomState(message.roomId);
-    if ((room.gameType === 'BLACKJACK' || room.gameType === 'OMOK') && room.participants.length === 2 && room.participants.every((participant) => participant.isReady)) {
+    if ((room.gameType === 'BLACKJACK' || room.gameType === 'OMOK' || room.gameType === 'TIC_TAC_TOE') && room.participants.length === 2 && room.participants.every((participant) => participant.isReady)) {
       const session = room.gameType === 'OMOK'
         ? await this.gameSessionsService.startMultiplayerOmok(message.roomId)
-        : await this.gameSessionsService.startMultiplayerBlackjack(message.roomId);
+        : room.gameType === 'TIC_TAC_TOE'
+          ? await this.gameSessionsService.startMultiplayerTicTacToe(message.roomId)
+          : await this.gameSessionsService.startMultiplayerBlackjack(message.roomId);
       this.broadcast(message.roomId, 'session.started', session);
       if (room.gameType === 'OMOK') this.scheduleOmokTimeout(session);
+      if (room.gameType === 'TIC_TAC_TOE') this.scheduleTicTacToeTimeout(session);
     }
     return { event: 'room.updated', data: room };
   }
@@ -103,10 +107,33 @@ export class MultiplayerGateway {
     const connection = this.requireConnection(client);
     const session = typeof message.row === 'number' && typeof message.column === 'number'
       ? await this.gameSessionsService.applyOmokAction(message.sessionId, connection.user.id, { row: message.row, column: message.column })
+      : typeof message.cell === 'number'
+        ? await this.gameSessionsService.applyTicTacToeAction(message.sessionId, connection.user.id, message.cell)
       : await this.gameSessionsService.applyBlackjackAction(message.sessionId, connection.user.id, message.action);
     if (session.roomId) this.broadcast(session.roomId, 'session.updated', session);
     else this.send(client, 'session.updated', session);
     if (session.gameType === 'OMOK') this.scheduleOmokTimeout(session);
+    if (session.gameType === 'TIC_TAC_TOE') this.scheduleTicTacToeTimeout(session);
+  }
+
+  private scheduleTicTacToeTimeout(session: { id: string; roomId: string | null; gameType: string; state: unknown }) {
+    const state = session.state as { phase: string; turnDeadlineAt?: string };
+    const existingTimer = this.ticTacToeTimers.get(session.id);
+    if (existingTimer) clearTimeout(existingTimer);
+    if (session.gameType !== 'TIC_TAC_TOE' || state.phase === 'FINISHED' || !state.turnDeadlineAt) {
+      this.ticTacToeTimers.delete(session.id);
+      return;
+    }
+    const delay = Math.max(0, Date.parse(state.turnDeadlineAt) - Date.now());
+    const timer = setTimeout(async () => {
+      this.ticTacToeTimers.delete(session.id);
+      const updatedSession = await this.gameSessionsService.expireTicTacToeTurn(session.id);
+      if (updatedSession?.roomId) {
+        this.broadcast(updatedSession.roomId, 'session.updated', updatedSession);
+        this.scheduleTicTacToeTimeout(updatedSession as { id: string; roomId: string | null; gameType: string; state: unknown });
+      }
+    }, delay);
+    this.ticTacToeTimers.set(session.id, timer);
   }
 
   private scheduleOmokTimeout(session: { id: string; roomId: string | null; gameType: string; state: unknown }) {

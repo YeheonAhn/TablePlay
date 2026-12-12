@@ -44,7 +44,13 @@
 .omok-cell:disabled { opacity: 1; cursor: default; }
 .omok-cell:not(:disabled):hover:before, .omok-cell:not(:disabled):hover:after { background: #6b9e99; }
 .omok-table-card > .primary-button, .omok-table-card > .secondary-button { margin-top: 10px; }
+.ttt-table-card { max-width: 620px; margin: 0 auto; text-align: center; }
+.ttt-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); width: min(72vw, 420px); aspect-ratio: 1; margin: 34px auto; padding: 8px; background: #d8a76d; border: 1px solid #9c6e3e; box-shadow: 3px 4px 0 #b88754; overflow: hidden; }
+.ttt-cell { display: grid; place-items: center; width: 100%; height: 100%; min-width: 0; min-height: 0; color: #5d5550; background: #fffaf0; border: 2px solid #9c6e3e; font-family: Gaegu, cursive; font-size: clamp(3rem, 12vw, 5.5rem); line-height: 1; }
+.ttt-cell.x { color: #bc6865; }.ttt-cell.o { color: #4d817b; }.ttt-cell:disabled { opacity: 1; cursor: default; }
+.ttt-table-card > .primary-button { margin-top: 10px; }
  .lobby-card { max-width: 680px; }
- .lobby-room-name { margin: 18px 0; color: #8a6e64; font-family: Gaegu, cursive; font-size: 1.5rem; }
+ .lobby-room-name { margin: 18px 0 4px; color: #8a6e64; font-family: Gaegu, cursive; font-size: 1.5rem; }
+ .room-game-type { color: #6a817d; font-size: .75rem; font-weight: 700; }
  .create-room-form { display: flex; align-items: flex-end; gap: 14px; padding-bottom: 24px; border-bottom: 1px solid #decfc5; }.create-room-form label { flex: 1; margin-top: 0; }.create-room-form .primary-button { white-space: nowrap; }
  .room-list { display: grid; gap: 8px; margin-top: 22px; }.room-row { display: flex; justify-content: space-between; padding: 14px; color: #5d5550; background: #fffdf6; border: 1px solid #decfc5; border-radius: 7px; text-align: left; }.room-row span { color: #9d9189; font-size: .75rem; }.room-members { margin: 18px 0 24px; border-top: 1px solid #decfc5; }.member-row { display: flex; justify-content: space-between; padding: 13px 0; border-bottom: 1px solid #eadfd6; font-size: .8rem; }.member-row small { color: #5e998b; }

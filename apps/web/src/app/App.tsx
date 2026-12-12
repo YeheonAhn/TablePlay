@@ -34,8 +34,17 @@ type OmokState = {
   forbiddenMove?: "OVERLINE" | "DOUBLE_THREE" | "DOUBLE_FOUR";
   turnDeadlineAt?: string;
 };
-type SessionPlayer = { userId: string | null; playerType: "USER" | "COMPUTER"; stoneColor?: "BLACK" | "WHITE" };
-type Session = { id: string; gameType: string; state: BlackjackState | OmokState; players: SessionPlayer[] };
+type TicTacToeMark = "EMPTY" | "X" | "O";
+type TicTacToeState = {
+  board: TicTacToeMark[];
+  currentPlayer: "X" | "O";
+  phase: "PLAYING" | "FINISHED";
+  result?: "X_WIN" | "O_WIN" | "DRAW";
+  lastMove?: number;
+  turnDeadlineAt?: string;
+};
+type SessionPlayer = { userId: string | null; playerType: "USER" | "COMPUTER"; turnOrder: number; stoneColor?: "BLACK" | "WHITE" };
+type Session = { id: string; gameType: string; state: BlackjackState | OmokState | TicTacToeState; players: SessionPlayer[] };
 type MultiplayerPlayerState = { userId: string; hand: Card[]; stood: boolean; result?: "PLAYER_WIN" | "DEALER_WIN" | "DRAW" };
 type MultiplayerBlackjackState = {
   players: MultiplayerPlayerState[];
@@ -45,8 +54,9 @@ type MultiplayerBlackjackState = {
 };
 type MultiplayerBlackjackSession = { id: string; roomId: string; gameType: "BLACKJACK"; state: MultiplayerBlackjackState; players: SessionPlayer[] };
 type MultiplayerOmokSession = { id: string; roomId: string; gameType: "OMOK"; state: OmokState; players: SessionPlayer[] };
-type MultiplayerSession = MultiplayerBlackjackSession | MultiplayerOmokSession;
-type View = "home" | "blackjack" | "omok" | "multiplayer" | "lobby" | "mypage" | "records";
+type MultiplayerTicTacToeSession = { id: string; roomId: string; gameType: "TIC_TAC_TOE"; state: TicTacToeState; players: SessionPlayer[] };
+type MultiplayerSession = MultiplayerBlackjackSession | MultiplayerOmokSession | MultiplayerTicTacToeSession;
+type View = "home" | "blackjack" | "omok" | "tictactoe" | "multiplayer" | "lobby" | "mypage" | "records";
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ?? "http://localhost:3000/api";
 const WS_BASE_URL = import.meta.env.VITE_WS_BASE_URL ?? "ws://localhost:3000";
@@ -229,6 +239,23 @@ export function App() {
     }
   }
 
+  async function startTicTacToe() {
+    if (!token) return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(await request<Session>("/game-sessions", {
+        method: "POST",
+        body: JSON.stringify({ gameType: "TIC_TAC_TOE", playMode: "SINGLE" }),
+      }, token));
+      setView("tictactoe");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "틱택토를 시작하지 못했습니다.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function sendAction(action: "HIT" | "STAND") {
     if (!token || !session) return;
     setLoading(true);
@@ -266,6 +293,22 @@ export function App() {
       );
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "오목 착수를 처리하지 못했습니다.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function sendTicTacToeMove(cell: number) {
+    if (!token || !session || session.gameType !== "TIC_TAC_TOE") return;
+    setLoading(true);
+    setError("");
+    try {
+      setSession(await request<Session>(`/game-sessions/${session.id}/actions`, {
+        method: "POST",
+        body: JSON.stringify({ cell }),
+      }, token));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "틱택토 수를 처리하지 못했습니다.");
     } finally {
       setLoading(false);
     }
@@ -364,11 +407,17 @@ export function App() {
   if (view === "multiplayer" && multiplayerSession)
     return multiplayerSession.gameType === "OMOK"
       ? <MultiplayerOmok token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />
-      : <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
+      : multiplayerSession.gameType === "TIC_TAC_TOE"
+        ? <MultiplayerTicTacToe token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />
+        : <MultiplayerBlackjack token={token} user={user} session={multiplayerSession} onBackToRoom={() => { setLobbyRoomId(multiplayerSession.roomId); setMultiplayerSession(null); setView("lobby"); }} />;
   if (view === "omok" && session && session.gameType === "OMOK") {
     const omokState = session.state as OmokState;
     const player = session.players.find((candidate) => candidate.userId === user.id);
     return <OmokBoardScreen state={omokState} playerColor={player?.stoneColor} loading={loading} error={error} onMove={sendOmokMove} onNewGame={startOmok} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} />;
+  }
+  if (view === "tictactoe" && session && session.gameType === "TIC_TAC_TOE") {
+    const ticTacToeState = session.state as TicTacToeState;
+    return <TicTacToeScreen state={ticTacToeState} loading={loading} error={error} onMove={sendTicTacToeMove} onNewGame={startTicTacToe} onHome={() => { setSession(null); setView("home"); }} onRecords={() => setView("records")} onProfile={() => setView("mypage")} onLogout={logout} nickname={user.nickname} />;
   }
   if (view === "blackjack" && session && session.gameType === "BLACKJACK") {
     const blackjackState = session.state as BlackjackState;
@@ -435,6 +484,7 @@ export function App() {
       error={error}
       onStart={startBlackjack}
       onOmok={startOmok}
+      onTicTacToe={startTicTacToe}
       onLobby={() => setView("lobby")}
       onRecords={() => setView("records")}
       onProfile={() => setView("mypage")}
@@ -449,6 +499,7 @@ function Home({
   error,
   onStart,
   onOmok,
+  onTicTacToe,
   onLobby,
   onRecords,
   onProfile,
@@ -459,6 +510,7 @@ function Home({
   error: string;
   onStart: () => void;
   onOmok: () => void;
+  onTicTacToe: () => void;
   onLobby: () => void;
   onRecords: () => void;
   onProfile: () => void;
@@ -502,7 +554,7 @@ function Home({
             title="틱택토"
             subtitle="빠르게 한 판"
             color="yellow"
-            disabled
+            onClick={onTicTacToe}
           />
           <GameCard
             title="블랙잭"
@@ -736,20 +788,28 @@ function Lobby({
   function connectToRoom(room: Room) {
     localStorage.setItem(LOBBY_ROOM_KEY, room.id);
     socketRef.current?.close();
+    let connected = false;
+    let intentionalClose = false;
     const connection = new WebSocket(
       `${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`,
     );
     connection.onmessage = (event) => {
       const message = JSON.parse(event.data) as { event: string; data: Room | MultiplayerSession };
-      if (message.event === "connected")
+      if (message.event === "connected") {
+        connected = true;
         connection.send(
           JSON.stringify({ event: "room.join", data: { roomId: room.id } }),
         );
+      }
       if (message.event === "room.updated") setCurrentRoom(message.data as Room);
       if (message.event === "session.started") onSessionStarted(message.data as MultiplayerSession);
     };
-    connection.onerror = () =>
+    connection.onerror = () => {
+      if (connected) return;
+      if (connected) return;
+      if (connected || intentionalClose) return;
       setError("멀티플레이 서버에 연결하지 못했습니다.");
+    };
     connection.onclose = () => {
       if (socketRef.current !== connection) return;
       socketRef.current = null;
@@ -802,15 +862,17 @@ function Lobby({
 
   function leaveRoom() {
     if (socketRef.current) {
+      const connection = socketRef.current;
       if (currentRoom) {
-        socketRef.current.send(
+        connection.send(
           JSON.stringify({
             event: "room.leave",
             data: { roomId: currentRoom.id },
           }),
         );
       }
-      socketRef.current.close();
+      socketRef.current = null;
+      connection.close();
     }
     socketRef.current = null;
     localStorage.removeItem(LOBBY_ROOM_KEY);
@@ -835,6 +897,7 @@ function Lobby({
         {currentRoom ? (
           <>
             <p className="lobby-room-name">{currentRoom.roomName}</p>
+            <p className="room-game-type">게임 종류: {gameTypeLabel(currentRoom.gameType)}</p>
             <div className="room-members">
               {currentRoom.participants.map((participant) => (
                 <div className="member-row" key={participant.user.id}>
@@ -883,6 +946,7 @@ function Lobby({
                     onClick={() => connectToRoom(room)}
                   >
                     <strong>{room.roomName}</strong>
+                    <small className="room-game-type">{gameTypeLabel(room.gameType)}</small>
                     <span>
                       {room.participantCount ?? 0}/{room.maxCapacity}명
                     </span>
@@ -898,6 +962,10 @@ function Lobby({
       </section>
     </main>
   );
+}
+
+function gameTypeLabel(gameType: string) {
+  return ({ BLACKJACK: "블랙잭", OMOK: "오목", TIC_TAC_TOE: "틱택토", SEOTDA: "섯다" } as Record<string, string>)[gameType] ?? gameType;
 }
 
 function MultiplayerBlackjack({
@@ -920,10 +988,12 @@ function MultiplayerBlackjack({
 
   useEffect(() => {
     let disposed = false;
+    let connected = false;
     const connection = new WebSocket(`${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`);
     connection.onmessage = (event) => {
       const message = JSON.parse(event.data) as { event: string; data: MultiplayerSession | Room };
       if (message.event === "connected") {
+        connected = true;
         connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
       }
       if (message.event === "session.updated") setState((message.data as MultiplayerBlackjackSession).state);
@@ -968,6 +1038,58 @@ function MultiplayerBlackjack({
       <Rules />
     </main>
   );
+}
+
+function TicTacToeScreen({
+  state,
+  loading,
+  error,
+  onMove,
+  onNewGame,
+  onHome,
+  onRecords,
+  onProfile,
+  onLogout,
+  nickname,
+}: {
+  state: TicTacToeState;
+  loading: boolean;
+  error: string;
+  onMove: (cell: number) => void;
+  onNewGame: () => void;
+  onHome: () => void;
+  onRecords: () => void;
+  onProfile: () => void;
+  onLogout: () => void;
+  nickname: string;
+}) {
+  return (
+    <main className="game-layout">
+      <Header nickname={nickname} onHome={onHome} onRecords={onRecords} onProfile={onProfile} onLogout={onLogout} />
+      <section className="table-card ttt-table-card">
+        <div className="table-header">
+          <div><p className="eyebrow">TIC-TAC-TOE / NEWELL-SIMON AI</p><h2>{ticTacToeResultLabel(state)}</h2></div>
+          <div className="omok-color-badge">YOU: X</div>
+        </div>
+        <div className="ttt-board" role="grid" aria-label="Tic-tac-toe board">
+          {state.board.map((mark, cell) => <button className={`ttt-cell ${mark.toLowerCase()}`} key={cell} disabled={loading || state.phase === "FINISHED" || mark !== "EMPTY" || state.currentPlayer !== "X"} onClick={() => onMove(cell)}>{mark === "EMPTY" ? "" : mark}</button>)}
+        </div>
+        {error && <p className="error-message">{error}</p>}
+        {state.phase === "FINISHED" && <button className="primary-button" onClick={onNewGame}>NEW GAME</button>}
+      </section>
+      <TicTacToeRules />
+    </main>
+  );
+}
+
+function TicTacToeRules() {
+  return <section className="rules-panel"><div className="section-title"><h2>게임 방법</h2></div><p className="rules-kicker">틱택토</p><div className="rules-grid"><div><strong>목표</strong><p>3x3 보드에서 자신의 표시 3개를 가로, 세로 또는 대각선으로 먼저 연결합니다.</p></div><div><strong>PLAYER</strong><p>당신은 X이며 빈 칸을 선택해 수를 둡니다.</p></div><div><strong>COMPUTER</strong><p>컴퓨터는 Newell-Simon 우선순위 전략으로 수를 선택합니다.</p></div><div><strong>무승부</strong><p>승자가 없이 모든 칸이 채워지면 무승부입니다.</p></div></div></section>;
+}
+
+function ticTacToeResultLabel(state: TicTacToeState) {
+  if (state.phase !== "FINISHED") return state.currentPlayer === "X" ? "YOUR TURN" : "COMPUTER TURN";
+  if (state.result === "DRAW") return "DRAW";
+  return state.result === "X_WIN" ? "YOU WIN" : "COMPUTER WINS";
 }
 
 function OmokBoardScreen({
@@ -1017,6 +1139,71 @@ function OmokBoardScreen({
   );
 }
 
+function MultiplayerTicTacToe({
+  token,
+  user,
+  session,
+  onBackToRoom,
+}: {
+  token: string;
+  user: User;
+  session: MultiplayerTicTacToeSession;
+  onBackToRoom: () => void;
+}) {
+  const [state, setState] = useState(session.state);
+  const [socket, setSocket] = useState<WebSocket | null>(null);
+  const [error, setError] = useState("");
+  const [secondsLeft, setSecondsLeft] = useState(10);
+  const player = session.players.find((candidate) => candidate.userId === user.id);
+  const playerMark = player?.turnOrder === 1 ? "X" : "O";
+  const isMyTurn = state.phase === "PLAYING" && state.currentPlayer === playerMark;
+
+  useEffect(() => {
+    const updateCountdown = () => setSecondsLeft(state.turnDeadlineAt ? Math.max(0, Math.ceil((Date.parse(state.turnDeadlineAt) - Date.now()) / 1000)) : 10);
+    updateCountdown();
+    const timer = window.setInterval(updateCountdown, 250);
+    return () => window.clearInterval(timer);
+  }, [state.turnDeadlineAt]);
+
+  useEffect(() => {
+    let disposed = false;
+    let connected = false;
+    const connection = new WebSocket(`${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`);
+    connection.onmessage = (event) => {
+      const message = JSON.parse(event.data) as { event: string; data: MultiplayerTicTacToeSession };
+      if (message.event === "connected") {
+        connected = true;
+        connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
+      }
+      if (message.event === "session.updated") setState(message.data.state);
+    };
+    connection.onerror = () => { if (!disposed && !connected) setError("멀티플레이 서버에 연결하지 못했습니다."); };
+    setSocket(connection);
+    return () => { disposed = true; connection.close(); };
+  }, [session.roomId, token]);
+
+  function sendMove(cell: number) {
+    if (!socket || !isMyTurn) return;
+    socket.send(JSON.stringify({ event: "session.action", data: { sessionId: session.id, cell } }));
+  }
+
+  return (
+    <main className="game-layout">
+      <Header nickname={user.nickname} onHome={state.phase === "FINISHED" ? onBackToRoom : () => undefined} onRecords={() => undefined} onProfile={() => undefined} onLogout={state.phase === "FINISHED" ? onBackToRoom : () => undefined} />
+      <section className="table-card ttt-table-card">
+        <div className="table-header"><div><p className="eyebrow">MULTIPLAYER TIC-TAC-TOE</p><h2>{state.phase === "FINISHED" ? ticTacToeResultLabel(state) : isMyTurn ? "YOUR TURN" : "OPPONENT TURN"}</h2></div><div className="omok-color-badge">YOU: {playerMark}</div></div>
+        {state.phase === "PLAYING" && <p className={`omok-timer ${secondsLeft <= 3 ? "warning" : ""}`}>남은 시간 {secondsLeft}초</p>}
+        <div className="ttt-board" role="grid" aria-label="Multiplayer tic-tac-toe board">
+          {state.board.map((mark, cell) => <button className={`ttt-cell ${mark.toLowerCase()}`} key={cell} disabled={!isMyTurn || mark !== "EMPTY"} onClick={() => sendMove(cell)}>{mark === "EMPTY" ? "" : mark}</button>)}
+        </div>
+        {error && <p className="error-message">{error}</p>}
+        {state.phase === "FINISHED" && <button className="secondary-button" onClick={onBackToRoom}>게임룸으로 돌아가기</button>}
+      </section>
+      <TicTacToeRules />
+    </main>
+  );
+}
+
 function MultiplayerOmok({
   token,
   user,
@@ -1046,13 +1233,17 @@ function MultiplayerOmok({
 
   useEffect(() => {
     let disposed = false;
+    let connected = false;
     const connection = new WebSocket(`${WS_BASE_URL}/multiplayer?token=${encodeURIComponent(token)}`);
     connection.onmessage = (event) => {
       const message = JSON.parse(event.data) as { event: string; data: MultiplayerOmokSession };
-      if (message.event === "connected") connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
+      if (message.event === "connected") {
+        connected = true;
+        connection.send(JSON.stringify({ event: "room.join", data: { roomId: session.roomId } }));
+      }
       if (message.event === "session.updated") setState(message.data.state);
     };
-    connection.onerror = () => { if (!disposed) setError("멀티플레이 서버에 연결하지 못했습니다."); };
+    connection.onerror = () => { if (!disposed && !connected) setError("멀티플레이 서버에 연결하지 못했습니다."); };
     setSocket(connection);
     return () => { disposed = true; connection.close(); };
   }, [session.roomId, token]);

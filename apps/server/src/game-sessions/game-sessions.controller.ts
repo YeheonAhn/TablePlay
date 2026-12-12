@@ -23,7 +23,7 @@ export class GameSessionsController {
   applyAction(
     @Param('sessionId') sessionId: string,
     @Req() request: AuthenticatedRequest,
-    @Body() body: { action?: BlackjackAction; row?: number; column?: number },
+    @Body() body: { action?: BlackjackAction; row?: number; column?: number; cell?: number },
   ) {
     if (typeof body.row === 'number' && typeof body.column === 'number') {
       return this.gameSessionsService.applyOmokAction(
@@ -31,6 +31,9 @@ export class GameSessionsController {
         request.user!.id,
         { row: body.row, column: body.column } satisfies OmokAction,
       );
+    }
+    if (typeof body.cell === 'number') {
+      return this.gameSessionsService.applyTicTacToeAction(sessionId, request.user!.id, body.cell);
     }
     return this.gameSessionsService.applyBlackjackAction(sessionId, request.user!.id, body.action as BlackjackAction);
   }
